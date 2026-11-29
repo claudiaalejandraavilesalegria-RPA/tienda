@@ -190,3 +190,5 @@ h2 { color: var(--marino); }
 .btn.enorme { background: linear-gradient(180deg, #E8202A, var(--marca)); font-size: 1.5rem; }
 .grabando .punto { background: var(--marca); }
 .panel.centro { border: 2px dashed var(--oro); }
+.panel.revisar { background: var(--oro-claro); border: 2px solid var(--oro); margin-bottom: 12px; }
+.panel.revisar .fila { background: #fff; border-radius: 10px; margin-top: 6px; }

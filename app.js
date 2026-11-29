@@ -230,6 +230,28 @@
       </div>`;
   }
 
+  // ---- Aviso de venta sin stock ----
+  // Permite vender igual (puede faltar registrar una compra), pero pide confirmación.
+  let accionPendiente = null;
+  function enCarrito(id) {
+    const it = S.carrito.find((i) => i.producto_id === id);
+    return it ? it.cantidad : 0;
+  }
+  function conStock(p, cantidadTotal, continuar) {
+    const hay = stockDe(p.id);
+    if (cantidadTotal <= hay + 1e-9) return continuar();
+    accionPendiente = continuar;
+    const u = p.unidad === "unidad" ? "" : ` ${p.unidad}`;
+    abrirModal(`
+      <h2>⚠️ No hay suficiente ${esc(p.nombre)}</h2>
+      <p>Según la app hay <b>${cant(hay)}${esc(u)}</b> y quieres vender <b>${cant(cantidadTotal)}${esc(u)}</b>.</p>
+      <p class="sub">Puede que falte registrar una compra o corregir el stock en Productos.</p>
+      <div class="acciones">
+        <button class="btn sec" data-a="cerrar">No vender</button>
+        <button class="btn" data-a="vender-igual">Vender igual</button>
+      </div>`);
+  }
+
   function agregarAlCarrito(p, cantidad) {
     const precio = num(p.precio_venta);
     const existente = S.carrito.find((i) => i.producto_id === p.id);
@@ -497,7 +519,18 @@
       (!f || normal(p.nombre).includes(f)) &&
       (!S.soloPocoStock || (p.activo !== false && stockDe(p.id) <= num(p.stock_minimo)))
     );
+    const negativos = S.productos.filter((p) => stockDe(p.id) < 0);
     return `
+      ${negativos.length ? `
+      <div class="panel revisar">
+        <b>⚠️ Stock negativo – revisar</b>
+        <p class="sub">Se vendió más de lo registrado. Falta anotar una compra o corregir el stock después de contar.</p>
+        ${negativos.map((p) => `<button class="fila clic" data-a="contar" data-id="${p.id}">
+          <span class="emoji-m">${esc(p.emoji || "📦")}</span>
+          <span class="crece"><b>${esc(p.nombre)}</b></span>
+          <span class="stock-m bajo">${cant(stockDe(p.id))}<small> ${esc(p.unidad)}</small></span>
+        </button>`).join("")}
+      </div>` : ""}
       <div class="buscador fila-b">
         <input type="search" placeholder="🔍 Buscar" value="${esc(S.filtro)}" data-in="filtro">
         <button class="btn" data-a="nuevo-prod">➕ Nuevo</button>
@@ -730,9 +763,14 @@
     "agregar": (el) => {
       const p = prod(el.dataset.id);
       if (!num(p.precio_venta)) { toast("Este producto no tiene precio. Ponlo en Productos.", "error"); return; }
-      if (esDivisible(p)) modalCantidad(p); else agregarAlCarrito(p, 1);
+      if (esDivisible(p)) modalCantidad(p);
+      else conStock(p, enCarrito(p.id) + 1, () => agregarAlCarrito(p, 1));
     },
-    "mas": (el) => { const it = S.carrito[el.dataset.k]; agregarAlCarrito(prod(it.producto_id), esDivisible(prod(it.producto_id)) ? 0.5 : 1); },
+    "mas": (el) => {
+      const it = S.carrito[el.dataset.k], p = prod(it.producto_id), paso = esDivisible(p) ? 0.5 : 1;
+      conStock(p, it.cantidad + paso, () => agregarAlCarrito(p, paso));
+    },
+    "vender-igual": () => { const f = accionPendiente; accionPendiente = null; cerrarModal(); if (f) f(); },
     "menos": (el) => {
       const k = +el.dataset.k, it = S.carrito[k], p = prod(it.producto_id);
       it.cantidad = redondear(it.cantidad - (esDivisible(p) ? 0.5 : 1), 3);
@@ -751,12 +789,12 @@
       const p = prod(el.dataset.id), q = num($("#m-cant").value);
       if (el.dataset.k !== undefined) {
         const k = +el.dataset.k;
-        if (q <= 0) S.carrito.splice(k, 1);
-        else Object.assign(S.carrito[k], { cantidad: q, subtotal: redondear(q * S.carrito[k].precio_unitario, 2) });
-        cerrarModal(); render(); return;
+        if (q <= 0) { S.carrito.splice(k, 1); cerrarModal(); render(); return; }
+        const aplicar = () => { Object.assign(S.carrito[k], { cantidad: q, subtotal: redondear(q * S.carrito[k].precio_unitario, 2) }); render(); };
+        cerrarModal(); conStock(p, q, aplicar); return;
       }
       if (q <= 0) return toast("Escribe una cantidad", "error");
-      cerrarModal(); agregarAlCarrito(p, q);
+      cerrarModal(); conStock(p, enCarrito(p.id) + q, () => agregarAlCarrito(p, q));
     },
     "cobrar": () => modalCobrar(),
     "pago-rapido": (el) => { $("#m-pago").value = cant(el.dataset.v); mostrarCambio(); },
