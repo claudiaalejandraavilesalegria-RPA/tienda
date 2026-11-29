@@ -144,6 +144,10 @@
   async function procesarAudios(catalogo) {
     const audios = (await DB.todos("audios")).filter((a) => a.estado === "grabado");
     let listos = 0;
+    // Si la IA dijo "ocupada / límite alcanzado", esperar un rato antes de volver a intentar
+    // (cada intento gasta cuota gratuita).
+    const pausa = await DB.leerMeta("pausa_ia", 0);
+    if (audios.length && Date.now() < pausa) return 0;
     for (const a of audios) {
       try {
         const audio = await Grabadora.aBase64(a.blob);
@@ -160,7 +164,8 @@
         });
         const d = await r.json().catch(() => ({}));
         if (r.status === 429) {
-          await DB.guardar({ audios: [{ ...a, error: d.mensaje || "La IA está ocupada o se alcanzó el límite gratuito. Se reintentará solo más tarde." }] });
+          await DB.escribirMeta("pausa_ia", Date.now() + 20 * 60 * 1000); // reintentar en 20 min
+          await DB.guardar({ audios: [{ ...a, error: "La IA está ocupada o se alcanzó el límite gratuito de hoy. Se reintentará sola en unos 20 minutos. Mientras tanto puedes anotar la compra a mano." }] });
           break; // no insistir con los demás ahora
         }
         if (!r.ok || !d.ok) throw new Error(d.mensaje || d.error || `Error ${r.status}`);
