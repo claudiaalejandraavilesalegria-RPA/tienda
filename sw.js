@@ -3,7 +3,7 @@
 //  IMPORTANTE: cada vez que cambies un archivo de la app, sube el número
 //  de VERSION (ej. "tienda-v2") para que los dispositivos se actualicen.
 // =====================================================================
-const VERSION = "tienda-v11";
+const VERSION = "tienda-v12";
 const ARCHIVOS = [
   "./", "./index.html", "./styles.css", "./config.js", "./db.js", "./audio.js",
   "./sync.js", "./app.js", "./manifest.json",

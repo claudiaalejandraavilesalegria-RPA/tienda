@@ -13,8 +13,20 @@
     stock: new Map(), vista: "vender", carrito: [], filtro: "", categoria: "Todas",
     periodo: "hoy", soloPocoStock: false, editor: null, sesion: null,
     estadoSync: { texto: "", tipo: "gris" }, dispositivo: "",
-    margenes: null,
+    margenes: null, gastos: null, verMateriales: false,
   };
+
+  // Gastos: transporte por cada día con compras + gastos fijos mensuales (se comparten entre dispositivos).
+  const GASTOS_INICIALES = {
+    transporte: { activo: true, litros: 4, precio: 7 },
+    fijos: [
+      { id: "alquiler", nombre: "Alquiler", mensual: 0 },
+      { id: "agua", nombre: "Agua", mensual: 0 },
+      { id: "luz", nombre: "Luz", mensual: 0 },
+    ],
+  };
+  const copia = (o) => JSON.parse(JSON.stringify(o));
+  const esMat = (p) => !!(p && p.es_material);
 
   // Margen (sobre el precio de venta) y merma por categoría, para sugerir precios. Se guarda en este dispositivo.
   const MARGENES_INICIALES = {
@@ -62,6 +74,8 @@
     const filaMargenes = ajustes.find((a) => a.id === "margenes");
     // (si se está escribiendo un margen y aún no se guardó, no pisarlo)
     if (!temporizadorAjuste) S.margenes = filaMargenes && filaMargenes.valor ? filaMargenes.valor : JSON.parse(JSON.stringify(MARGENES_INICIALES));
+    const filaGastos = ajustes.find((a) => a.id === "gastos");
+    if (!temporizadorGastos) S.gastos = filaGastos && filaGastos.valor ? filaGastos.valor : copia(GASTOS_INICIALES);
     productos.sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
     operaciones.sort((a, b) => (a.fecha < b.fecha ? 1 : -1));
     audios.sort((a, b) => (a.fecha < b.fecha ? 1 : -1));
@@ -152,9 +166,10 @@
       cantidad: redondear(it.cantidad, 3), precio_unitario: redondear(it.precio_unitario, 4),
       subtotal: redondear(it.subtotal, 2), oferta_id: it.oferta_id || null, updated_at: t, _pend: 1,
     }));
-    const total = redondear(lineas.reduce((s, l) => s + l.subtotal, 0), 2);
+    const total = extra.total !== undefined ? redondear(num(extra.total), 2) : redondear(lineas.reduce((s, l) => s + l.subtotal, 0), 2);
     const op = {
       id, tipo, fecha: t, total, pago: extra.pago ?? null, nota: extra.nota || null,
+      gasto_id: extra.gasto_id || null, gasto_mes: extra.gasto_mes || null,
       origen: extra.origen || "manual", dispositivo: S.dispositivo, anulada: false, updated_at: t, _pend: 1,
     };
     await DB.guardar({ operaciones: [op], lineas });
@@ -167,7 +182,11 @@
   async function guardarAjuste(id, valor) {
     await DB.guardar({ ajustes: [{ id, valor, updated_at: ahora(), _pend: 1 }] });
   }
-  let temporizadorAjuste = null;
+  let temporizadorAjuste = null, temporizadorGastos = null;
+  function guardarGastosLuego() {
+    clearTimeout(temporizadorGastos);
+    temporizadorGastos = setTimeout(async () => { temporizadorGastos = null; await guardarAjuste("gastos", S.gastos); programarSync(); }, 600);
+  }
   function guardarMargenesLuego() {
     clearTimeout(temporizadorAjuste);
     temporizadorAjuste = setTimeout(async () => { temporizadorAjuste = null; await guardarAjuste("margenes", S.margenes); programarSync(); }, 600);
@@ -247,14 +266,14 @@
 
   // ================= VENDER =================
   function categorias() {
-    const set = new Set(S.productos.filter((p) => p.activo !== false).map((p) => p.categoria || "Otros"));
+    const set = new Set(S.productos.filter((p) => p.activo !== false && !esMat(p)).map((p) => p.categoria || "Otros"));
     return ["Todas", ...[...set].sort()];
   }
 
   function vVender() {
     const f = normal(S.filtro);
     const lista = S.productos.filter((p) =>
-      p.activo !== false &&
+      p.activo !== false && !esMat(p) &&
       (S.categoria === "Todas" || (p.categoria || "Otros") === S.categoria) &&
       (!f || normal(p.nombre).includes(f) || (p.sinonimos || []).some((s) => normal(s).includes(f)))
     );
@@ -434,6 +453,19 @@
   // ================= COMPRAS =================
   let relojGrabacion = null;
 
+  function panelFaltaComprar() {
+    const mats = S.productos.filter((p) => esMat(p) && p.falta && p.activo !== false);
+    const pocos = S.productos.filter((p) => !esMat(p) && p.activo !== false && num(p.stock_minimo) > 0 && stockDe(p.id) <= num(p.stock_minimo));
+    if (!mats.length && !pocos.length) return "";
+    return `<h2>🛒 Falta comprar</h2>
+      <div class="lista">
+        ${mats.map((p) => `<div class="fila"><span>${esc(p.emoji || "")} <b>${esc(p.nombre)}</b> <small class="sub">material</small></span>
+          <button class="link" data-a="falta" data-id="${p.id}">Ya no falta</button></div>`).join("")}
+        ${pocos.map((p) => `<div class="fila"><span>${esc(p.emoji || "")} <b>${esc(p.nombre)}</b></span>
+          <span class="stock-m bajo">quedan ${cant(stockDe(p.id))}<small> ${esc(p.unidad)}</small></span></div>`).join("")}
+      </div>`;
+  }
+
   function vCompras() {
     const grabando = Grabadora.grabando();
     const compras = S.operaciones.filter((o) => o.tipo === "compra" && !o.anulada).slice(0, 15);
@@ -466,6 +498,8 @@
             </div>
           </div>`).join("")}
       </div>` : ""}
+
+      ${panelFaltaComprar()}
 
       <h2>Últimas compras</h2>
       ${compras.length ? `<div class="lista">${compras.map(filaOperacion).join("")}</div>` : `<p class="vacio">Todavía no hay compras.</p>`}`;
@@ -521,7 +555,8 @@
 
   const lineaVacia = () => ({ producto_id: "", nombre_nuevo: "", nombre_dicho: "", unidad: "unidad", cantidad: "", costo: "", precio: "", categoria: "Otros", duda: "" });
   const CATEGORIAS_BASE = ["Frutas", "Verduras", "Abarrotes", "Hogar", "Otros"];
-  const listaCategorias = () => [...new Set([...CATEGORIAS_BASE, ...S.productos.map((x) => x.categoria).filter(Boolean)])];
+  const listaCategorias = (conMateriales = false) => [...new Set([...CATEGORIAS_BASE, ...S.productos.filter((x) => !esMat(x)).map((x) => x.categoria).filter(Boolean)])]
+    .concat(conMateriales ? ["Materiales"] : []);
 
   function pintarEditor() {
     const E = S.editor;
@@ -529,7 +564,7 @@
     const opciones = (sel) => `
       <option value="" ${!sel ? "selected" : ""}>— Elegir producto —</option>
       <option value="nuevo" ${sel === "nuevo" ? "selected" : ""}>➕ Producto nuevo</option>
-      ${S.productos.map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})</option>`).join("")}`;
+      ${S.productos.map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})${esMat(p) ? " · material" : ""}</option>`).join("")}`;
 
     abrirModal(`
       <h2>${E.audioId ? "Revisar compra" : "Anotar compra"}</h2>
@@ -545,15 +580,15 @@
                 <input placeholder="Nombre del producto" value="${esc(l.nombre_nuevo)}" data-in="ed-nombre" data-k="${k}">
                 <select data-ch="ed-unidad" data-k="${k}">${UNIDADES.map((u) => `<option ${u === l.unidad ? "selected" : ""}>${u}</option>`).join("")}</select>
               </div>
-              <label>Categoría<select data-ch="ed-cat" data-k="${k}">${listaCategorias().map((c) => `<option ${c === l.categoria ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>` : ""}
+              <label>Categoría<select data-ch="ed-cat" data-k="${k}">${listaCategorias(true).map((c) => `<option ${c === l.categoria ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>` : ""}
             <div class="dos">
               <label>Cantidad<input inputmode="decimal" value="${esc(l.cantidad)}" data-in="ed-cant" data-k="${k}"></label>
               <label>Pagó en total (${C.MONEDA})<input inputmode="decimal" value="${esc(l.costo)}" data-in="ed-costo" data-k="${k}"></label>
             </div>
             <div class="derivado" id="ed-der-${k}">${derivadoLinea(l)}</div>
-            <label class="precio-venta">Precio de venta (${C.MONEDA} por <span id="ed-u-${k}">${esc(unidadLinea(l))}</span>)
+            ${esLineaMaterial(l) ? "" : `<label class="precio-venta">Precio de venta (${C.MONEDA} por <span id="ed-u-${k}">${esc(unidadLinea(l))}</span>)
               <input inputmode="decimal" value="${esc(l.precio)}" id="ed-precio-${k}" data-in="ed-precio" data-k="${k}" placeholder="0"></label>
-            <div class="sugerencia" id="ed-sug-${k}">${sugerenciaLinea(l, k)}</div>
+            <div class="sugerencia" id="ed-sug-${k}">${sugerenciaLinea(l, k)}</div>`}
             ${l.duda ? `<div class="duda">❓ ${esc(l.duda)}</div>` : ""}
             <button class="link rojo" data-a="ed-quitar" data-k="${k}">Quitar</button>
           </div>`).join("")}
@@ -567,9 +602,11 @@
       </div>`, "alto");
   }
 
+  const esLineaMaterial = (l) => (l.producto_id === "nuevo" ? l.categoria === "Materiales" : esMat(prod(l.producto_id)));
   const unidadLinea = (l) => (l.producto_id && l.producto_id !== "nuevo" ? prod(l.producto_id)?.unidad : l.unidad) || "unidad";
   const categoriaLinea = (l) => (l.producto_id && l.producto_id !== "nuevo" ? prod(l.producto_id)?.categoria : l.categoria) || "Otros";
   function sugerenciaLinea(l, k) {
+    if (esLineaMaterial(l)) return "";
     const c = num(l.cantidad), t = num(l.costo);
     if (!c || !t) return "";
     const costo = t / c, cat = categoriaLinea(l), m = margenDe(cat);
@@ -653,8 +690,9 @@
         p = S.productos.find((x) => normal(x.nombre) === normal(l.nombre_nuevo));
         if (!p) {
           p = await guardarProducto({
-            id: DB.nuevoId(), nombre: l.nombre_nuevo.trim(), emoji: "📦", unidad: l.unidad,
-            precio_venta: redondear(num(l.precio), 2), categoria: l.categoria || "Otros", sinonimos: [], stock_minimo: 0, activo: true,
+            id: DB.nuevoId(), nombre: l.nombre_nuevo.trim(), emoji: l.categoria === "Materiales" ? "🛍️" : "📦", unidad: l.unidad,
+            precio_venta: l.categoria === "Materiales" ? 0 : redondear(num(l.precio), 2), categoria: l.categoria || "Otros", sinonimos: [], stock_minimo: 0, activo: true,
+            es_material: l.categoria === "Materiales", falta: false,
           });
           S.productos.push(p);
         }
@@ -683,11 +721,16 @@
       items.push({ producto_id: p.id, cantidad: c, precio_unitario: c ? t / c : 0, subtotal: t });
     }
     await guardarOperacion("compra", items, { nota: E.nota, origen: E.audioId ? "audio" : "manual" });
+    // Materiales comprados: se quita el aviso "falta comprar".
+    for (const id of new Set(items.map((i) => i.producto_id))) {
+      const p = prod(id);
+      if (esMat(p) && p.falta) await guardarProducto({ ...p, falta: false });
+    }
     if (E.audioId) await DB.borrar("audios", E.audioId);
     S.editor = null;
     cerrarModal();
     await recargar();
-    const sinPrecio = items.filter((i) => !num(prod(i.producto_id)?.precio_venta)).length;
+    const sinPrecio = items.filter((i) => !esMat(prod(i.producto_id)) && !num(prod(i.producto_id)?.precio_venta)).length;
     toast("Compra guardada ✓");
     if (cambiosPrecio.length) toast(`Precio actualizado: ${cambiosPrecio.join(", ")}`, "info");
     if (sinPrecio) toast(`${sinPrecio} producto(s) nuevo(s) sin precio de venta. Ponlo en Productos.`, "info");
@@ -695,14 +738,61 @@
   }
 
   // ================= PRODUCTOS =================
-  function vProductos() {
+  function ultimaCompra(productoId) {
+    const ops = new Map(S.operaciones.map((o) => [o.id, o]));
+    let mejor = null;
+    for (const l of S.lineas) {
+      if (l.producto_id !== productoId) continue;
+      const o = ops.get(l.operacion_id);
+      if (!o || o.tipo !== "compra" || o.anulada) continue;
+      if (!mejor || o.fecha > mejor.fecha) mejor = { fecha: o.fecha, costo: num(l.precio_unitario), cantidad: num(l.cantidad) };
+    }
+    return mejor;
+  }
+
+  function pestanasProductos() {
+    const nMat = S.productos.filter((p) => esMat(p) && p.falta).length;
+    return `<div class="chips">
+      <button class="chip ${!S.verMateriales ? "activo" : ""}" data-a="ver-materiales" data-v="0">🛒 Para vender</button>
+      <button class="chip ${S.verMateriales ? "activo" : ""}" data-a="ver-materiales" data-v="1">🧻 Materiales${nMat ? ` <span class="globo">${nMat}</span>` : ""}</button>
+    </div>`;
+  }
+
+  function filaMaterial(p) {
+    const u = ultimaCompra(p.id);
+    return `<div class="fila material ${p.falta ? "falta" : ""} ${p.activo === false ? "inactivo" : ""}">
+      <button class="crece clic sin-borde" data-a="editar-prod" data-id="${p.id}">
+        <span class="emoji-m">${esc(p.emoji || "📦")}</span>
+        <span><b>${esc(p.nombre)}</b><br><small>${u ? `Última compra: ${bs(u.costo)} / ${esc(p.unidad)} · ${fechaCorta(u.fecha)}` : "Sin compras todavía"}</small></span>
+      </button>
+      <button class="btn ${p.falta ? "" : "sec"} mini-btn" data-a="falta" data-id="${p.id}">${p.falta ? "⚠️ Falta comprar" : "Queda poco"}</button>
+    </div>`;
+  }
+
+  function vMateriales() {
     const f = normal(S.filtro);
-    const lista = S.productos.filter((p) =>
+    const lista = S.productos.filter((p) => esMat(p) && (!f || normal(p.nombre).includes(f)))
+      .sort((a, b) => (b.falta ? 1 : 0) - (a.falta ? 1 : 0));
+    return `
+      ${pestanasProductos()}
+      <p class="sub">Bolsas, bandejas, plástico… No se venden. Cuando veas que se acaban, toca <b>Queda poco</b> y aparecerán en <b>Falta comprar</b> (en Compras). Al anotar la compra se quita el aviso solo.</p>
+      <div class="buscador fila-b">
+        <input type="search" placeholder="🔍 Buscar" value="${esc(S.filtro)}" data-in="filtro">
+        <button class="btn" data-a="nuevo-material">➕ Nuevo</button>
+      </div>
+      <div class="lista">${lista.map(filaMaterial).join("") || `<p class="vacio">Todavía no hay materiales.</p>`}</div>`;
+  }
+
+  function vProductos() {
+    if (S.verMateriales) return vMateriales();
+    const f = normal(S.filtro);
+    const lista = S.productos.filter((p) => !esMat(p) &&
       (!f || normal(p.nombre).includes(f)) &&
       (!S.soloPocoStock || (p.activo !== false && stockDe(p.id) <= num(p.stock_minimo)))
     );
-    const negativos = S.productos.filter((p) => stockDe(p.id) < 0);
+    const negativos = S.productos.filter((p) => !esMat(p) && stockDe(p.id) < 0);
     return `
+      ${pestanasProductos()}
       ${negativos.length ? `
       <div class="panel revisar">
         <b>⚠️ Stock negativo – revisar</b>
@@ -734,33 +824,42 @@
       ${!S.productos.length ? `<button class="btn sec ancho" data-a="ejemplos">Cargar productos de ejemplo</button>` : ""}`;
   }
 
-  function modalProducto(p = null) {
-    const n = p || { id: "", nombre: "", emoji: "📦", unidad: "unidad", precio_venta: "", categoria: "", sinonimos: [], stock_minimo: 0, activo: true };
+  function modalProducto(p = null, material = false) {
+    const n = p || { id: "", nombre: "", emoji: material ? "🛍️" : "📦", unidad: "unidad", precio_venta: "", categoria: material ? "Materiales" : "", sinonimos: [], stock_minimo: 0, activo: true, es_material: material };
+    const mat = esMat(n);
+    const u = p ? ultimaCompra(p.id) : null;
     const cats = [...new Set(["Frutas", "Verduras", "Abarrotes", "Hogar", "Otros", ...S.productos.map((x) => x.categoria).filter(Boolean)])];
     abrirModal(`
-      <h2>${p ? "Editar producto" : "Nuevo producto"}</h2>
+      <h2>${p ? (mat ? "Editar material" : "Editar producto") : (mat ? "Nuevo material" : "Nuevo producto")}</h2>
       <label>Nombre<input id="p-nombre" value="${esc(n.nombre)}"></label>
+      <label class="check"><input id="p-mat" type="checkbox" data-ch="p-mat" ${mat ? "checked" : ""}> 🧻 Es material (bolsas, bandejas…): no se vende</label>
+      <div class="solo-material">
+        ${u ? `<div class="sugerencia caja-costo">Última compra: <b>${bs(u.costo)}</b> por ${esc(n.unidad)} (${cant(u.cantidad)} el ${fechaCorta(u.fecha)})</div>` : ""}
+        <label class="check"><input id="p-falta" type="checkbox" ${n.falta ? "checked" : ""}> ⚠️ Queda poco / falta comprar</label>
+      </div>
       <label>Ícono</label>
       <div class="emojis">${EMOJIS.map((e) => `<button class="em ${e === n.emoji ? "activo" : ""}" data-a="elegir-emoji" data-v="${e}">${e}</button>`).join("")}</div>
       <input id="p-emoji" type="hidden" value="${esc(n.emoji || "📦")}">
       <div class="dos">
-        <label>Se vende por<select id="p-unidad" data-ch="o-prev">${UNIDADES.map((u) => `<option ${u === n.unidad ? "selected" : ""}>${u}</option>`).join("")}</select></label>
-        <label>Precio de venta (${C.MONEDA})<input id="p-precio" inputmode="decimal" data-in="o-prev" value="${n.precio_venta === "" ? "" : cant(n.precio_venta)}"></label>
+        <label><span class="solo-venta-i">Se vende por</span><span class="solo-material-i">Se compra por</span><select id="p-unidad" data-ch="o-prev">${UNIDADES.map((u) => `<option ${u === n.unidad ? "selected" : ""}>${u}</option>`).join("")}</select></label>
+        <label class="solo-venta">Precio de venta (${C.MONEDA})<input id="p-precio" inputmode="decimal" data-in="o-prev" value="${n.precio_venta === "" ? "" : cant(n.precio_venta)}"></label>
       </div>
-      <div class="dos">
-        <label>Categoría<input id="p-cat" list="cats" value="${esc(n.categoria || "")}"><datalist id="cats">${cats.map((c) => `<option value="${esc(c)}">`).join("")}</datalist></label>
+      <div class="dos solo-venta">
+        <label>Categoría<input id="p-cat" list="cats" value="${esc(mat ? "" : n.categoria || "")}"><datalist id="cats">${cats.map((c) => `<option value="${esc(c)}">`).join("")}</datalist></label>
         <label>Avisar si quedan menos de<input id="p-min" inputmode="decimal" value="${cant(n.stock_minimo || 0)}"></label>
       </div>
-      ${p ? infoCosto(p) : ""}
-      ${seccionDescuento(p)}
+      <div class="solo-venta">
+      ${p && !mat ? infoCosto(p) : ""}
+      ${seccionDescuento(mat ? null : p)}
+      </div>
       <label>Otros nombres (separados por coma)<input id="p-sin" value="${esc((n.sinonimos || []).join(", "))}" placeholder="papita, papa blanca"></label>
-      ${p ? `<label class="check"><input id="p-activo" type="checkbox" ${n.activo !== false ? "checked" : ""}> Se vende actualmente</label>
-      <div class="caja-stock">Stock actual: <b>${cant(stockDe(p.id))} ${esc(p.unidad)}</b>
+      ${p ? `<label class="check"><input id="p-activo" type="checkbox" ${n.activo !== false ? "checked" : ""}> <span class="solo-venta-i">Se vende actualmente</span><span class="solo-material-i">Se usa actualmente</span></label>
+      <div class="caja-stock solo-venta">Stock actual: <b>${cant(stockDe(p.id))} ${esc(p.unidad)}</b>
         <button class="btn sec" data-a="contar" data-id="${p.id}">Corregir stock</button></div>` : ""}
       <div class="acciones">
         <button class="btn sec" data-a="cerrar">Cancelar</button>
         <button class="btn" data-a="guardar-prod" data-id="${p ? p.id : ""}">Guardar</button>
-      </div>`, "alto");
+      </div>`, `alto ${mat ? "es-mat" : ""}`);
     vistaPreviaDescuento();
   }
 
@@ -817,15 +916,17 @@
     const repetido = S.productos.find((x) => normal(x.nombre) === normal(nombre) && x.id !== id);
     if (repetido) return toast("Ya existe un producto con ese nombre", "error");
     const base = id ? prod(id) : { id: DB.nuevoId() };
+    const mat = $("#p-mat").checked;
     const precio = redondear(num($("#p-precio").value), 2);
-    const d = leerDescuento(id ? base : null, precio);
+    const d = mat ? { oferta: null } : leerDescuento(id ? base : null, precio);
     if (d.error) return toast(d.error, "error");
     await guardarProducto({
       ...base, nombre, oferta: d.oferta,
+      es_material: mat, falta: mat ? $("#p-falta").checked : false,
       emoji: $("#p-emoji").value || "📦",
       unidad: $("#p-unidad").value,
-      precio_venta: redondear(num($("#p-precio").value), 2),
-      categoria: $("#p-cat").value.trim() || "Otros",
+      precio_venta: mat ? 0 : precio,
+      categoria: mat ? "Materiales" : ($("#p-cat").value.trim() || "Otros"),
       stock_minimo: num($("#p-min").value),
       sinonimos: $("#p-sin").value.split(",").map((s) => s.trim()).filter(Boolean),
       activo: id ? $("#p-activo").checked : true,
@@ -887,6 +988,41 @@
     return [ini.toISOString(), fin.toISOString()];
   }
 
+  const diaLocal = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const mesLocal = (d) => diaLocal(d).slice(0, 7);
+  const diasDelMes = (d) => new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  const nombreMes = (m) => new Date(`${m}-15T12:00:00`).toLocaleDateString("es-BO", { month: "long", year: "numeric" });
+  const costoTransporte = () => { const t = (S.gastos || GASTOS_INICIALES).transporte; return t && t.activo ? redondear(num(t.litros) * num(t.precio), 2) : 0; };
+
+  // Gastos de un periodo: transporte (por día con compras) + parte diaria de los gastos fijos
+  // (si se anotó el pago real de ese mes, se usa el real en vez del estimado) + otros gastos anotados.
+  function gastosPeriodo(ini, fin) {
+    const G = S.gastos || GASTOS_INICIALES;
+    const validas = S.operaciones.filter((o) => !o.anulada);
+    const fechasCompra = new Set(validas.filter((o) => o.tipo === "compra" && o.fecha >= ini && o.fecha < fin).map((o) => diaLocal(new Date(o.fecha))));
+    const porDia = costoTransporte();
+    const transporte = { dias: fechasCompra.size, porDia, total: redondear(fechasCompra.size * porDia, 2) };
+
+    const idsFijos = new Set((G.fijos || []).map((f) => f.id));
+    const pagos = validas.filter((o) => o.tipo === "gasto");
+    const hasta = new Date(Math.min(new Date(fin).getTime(), (() => { const h = new Date(); h.setHours(24, 0, 0, 0); return h.getTime(); })()));
+    const fijos = (G.fijos || []).filter((f) => f.nombre).map((f) => {
+      let total = 0, reales = 0, dias = 0;
+      for (let d = new Date(ini); d < hasta; d.setDate(d.getDate() + 1)) {
+        const mes = mesLocal(d);
+        const real = pagos.filter((o) => o.gasto_id === f.id && o.gasto_mes === mes).reduce((x, o) => x + num(o.total), 0);
+        total += (real > 0 ? real : num(f.mensual)) / diasDelMes(d);
+        if (real > 0) reales++;
+        dias++;
+      }
+      return { id: f.id, nombre: f.nombre, total: redondear(total, 2), real: reales > 0 && reales === dias, mixto: reales > 0 && reales < dias };
+    });
+    const otros = pagos.filter((o) => (!o.gasto_id || !idsFijos.has(o.gasto_id)) && o.fecha >= ini && o.fecha < fin);
+    const totalOtros = redondear(otros.reduce((x, o) => x + num(o.total), 0), 2);
+    const total = redondear(transporte.total + fijos.reduce((x, f) => x + f.total, 0) + totalOtros, 2);
+    return { transporte, fijos, otros: totalOtros, nOtros: otros.length, total };
+  }
+
   function vCaja() {
     const [ini, fin] = rangoPeriodo();
     const ops = S.operaciones.filter((o) => o.fecha >= ini && o.fecha < fin);
@@ -895,6 +1031,10 @@
     const compras = validas.filter((o) => o.tipo === "compra");
     const tv = ventas.reduce((s, o) => s + num(o.total), 0);
     const tc = compras.reduce((s, o) => s + num(o.total), 0);
+    const idsCompra = new Set(compras.map((o) => o.id));
+    const tMat = S.lineas.filter((l) => idsCompra.has(l.operacion_id) && esMat(prod(l.producto_id))).reduce((s, l) => s + num(l.subtotal), 0);
+    const G = gastosPeriodo(ini, fin);
+    const queda = tv - tc - G.total;
 
     const idsVenta = new Set(ventas.map((o) => o.id));
     const porProducto = new Map();
@@ -910,9 +1050,19 @@
       <div class="chips">${Object.entries(nombres).map(([k, v]) => `<button class="chip ${S.periodo === k ? "activo" : ""}" data-a="periodo" data-v="${k}">${v}</button>`).join("")}</div>
       <div class="resumen">
         <div class="cuadro verde"><small>Ventas (${ventas.length})</small><b>${bs(tv)}</b></div>
-        <div class="cuadro rojo"><small>Compras (${compras.length})</small><b>${bs(tc)}</b></div>
-        <div class="cuadro ${tv - tc >= 0 ? "azul" : "rojo"} doble"><small>Entró − salió</small><b>${bs(tv - tc)}</b></div>
+        <div class="cuadro rojo"><small>Compras (${compras.length})</small><b>${bs(tc)}</b>${tMat ? `<small>materiales ${bs(tMat)}</small>` : ""}</div>
+        <div class="cuadro naranja"><small>Gastos</small><b>${bs(G.total)}</b></div>
+        <div class="cuadro ${queda >= 0 ? "azul" : "rojo"}"><small>Queda</small><b>${bs(queda)}</b></div>
       </div>
+      <p class="sub centro">Queda = ventas − compras − gastos. Es aproximado: lo comprado que aún no se vendió cuenta como gasto.</p>
+      <details class="panel detalle-gastos">
+        <summary><b>Gastos del periodo: ${bs(G.total)}</b></summary>
+        <div class="fila"><span>🚚 Transporte <small class="sub">${G.transporte.dias} día(s) con compras × ${bs(G.transporte.porDia)}</small></span><b>${bs(G.transporte.total)}</b></div>
+        ${G.fijos.filter((f) => f.total > 0).map((f) => `<div class="fila"><span>🏠 ${esc(f.nombre)} <small class="sub">${f.real ? "pago real" : f.mixto ? "real + estimado" : "estimado"}</small></span><b>${bs(f.total)}</b></div>`).join("")}
+        ${G.nOtros ? `<div class="fila"><span>🧾 Otros gastos <small class="sub">${G.nOtros}</small></span><b>${bs(G.otros)}</b></div>` : ""}
+        <p class="sub">Los gastos fijos se reparten por día. Montos y transporte se cambian en ⚙️ Ajustes.</p>
+      </details>
+      <button class="btn sec ancho" data-a="nuevo-gasto">➕ Anotar gasto</button>
       ${top.length ? `<h2>Lo más vendido</h2><div class="lista">${top.map(([id, x]) => {
         const p = prod(id);
         return `<div class="fila"><span>${esc(p?.emoji || "")} ${esc(p?.nombre || "?")}</span><span>${cant(x.cantidad)} ${esc(p?.unidad || "")} · <b>${bs(x.total)}</b></span></div>`;
@@ -921,10 +1071,38 @@
       ${ops.length ? `<div class="lista">${ops.map(filaOperacion).join("")}</div>` : `<p class="vacio">No hay movimientos en este periodo.</p>`}`;
   }
 
+  function modalGasto() {
+    const fijos = ((S.gastos || GASTOS_INICIALES).fijos || []).filter((f) => f.nombre);
+    const hoy = new Date(), antes = new Date(hoy.getFullYear(), hoy.getMonth() - 1, 15);
+    abrirModal(`
+      <h2>➕ Anotar gasto</h2>
+      <label>¿Qué gasto?<select id="g-fijo" data-ch="g-fijo">
+        ${fijos.map((f) => `<option value="${esc(f.id)}">${esc(f.nombre)}</option>`).join("")}
+        <option value="otro">Otro gasto (reparación, etc.)</option>
+      </select></label>
+      <div class="dos">
+        <label>Monto (${C.MONEDA})<input id="g-monto" inputmode="decimal" placeholder="0"></label>
+        <label id="g-mes-caja" ${fijos.length ? "" : "hidden"}>¿De qué mes?<select id="g-mes">
+          <option value="${mesLocal(hoy)}">${esc(nombreMes(mesLocal(hoy)))}</option>
+          <option value="${mesLocal(antes)}">${esc(nombreMes(mesLocal(antes)))}</option>
+        </select></label>
+      </div>
+      <label>Nota<input id="g-nota" placeholder="opcional"></label>
+      <p class="sub">El pago real de un gasto fijo reemplaza al monto estimado de ese mes.</p>
+      <div class="acciones">
+        <button class="btn sec" data-a="cerrar">Cancelar</button>
+        <button class="btn" data-a="guardar-gasto">Guardar</button>
+      </div>`);
+    setTimeout(() => $("#g-monto")?.focus(), 50);
+  }
+
   function filaOperacion(o) {
     const lineas = S.lineas.filter((l) => l.operacion_id === o.id);
-    const resumen = lineas.map((l) => `${cant(l.cantidad)} ${prod(l.producto_id)?.nombre || "?"}${l.oferta_id ? " 🏷️" : ""}`).join(", ");
-    const icono = { venta: "🟢", compra: "🔴", ajuste: "⚙️" }[o.tipo];
+    const fijo = o.tipo === "gasto" && o.gasto_id ? ((S.gastos || GASTOS_INICIALES).fijos || []).find((f) => f.id === o.gasto_id) : null;
+    const resumen = o.tipo === "gasto"
+      ? `${fijo ? fijo.nombre : "Otro gasto"}${o.gasto_mes ? ` (${nombreMes(o.gasto_mes)})` : ""}`
+      : lineas.map((l) => `${cant(l.cantidad)} ${prod(l.producto_id)?.nombre || "?"}${l.oferta_id ? " 🏷️" : ""}`).join(", ");
+    const icono = { venta: "🟢", compra: "🔴", ajuste: "⚙️", gasto: "🟠" }[o.tipo] || "•";
     return `<div class="fila ${o.anulada ? "anulada" : ""}">
       <div class="crece"><b>${icono} ${o.tipo[0].toUpperCase() + o.tipo.slice(1)}</b> · ${fechaCorta(o.fecha)} ${hora(o.fecha)}${o.anulada ? " · ANULADA" : ""}<br>
         <small>${esc(resumen)}${o.nota ? ` · ${esc(o.nota)}` : ""}</small></div>
@@ -934,6 +1112,8 @@
   }
 
   // ================= AJUSTES =================
+  const textoTransporte = () => { const t = S.gastos.transporte; return t.activo ? `= ${bs(costoTransporte())} por cada día con compras` : "Desactivado"; };
+  const actualizarTextoTransporte = () => { const el = $("#texto-transporte"); if (el) el.textContent = textoTransporte(); };
   const ejemploMargen = (c) => `costo ${bs(10)} → ${bs(precioSugerido(10, c))}`;
 
   function vAjustes() {
@@ -956,12 +1136,33 @@
           <p class="sub">Se necesita internet solo esta vez. Después la app funciona sin conexión.</p>`}
       </div>
 
+      <h2>Gastos</h2>
+      <div class="panel">
+        <b>🚚 Transporte</b>
+        <label class="check"><input type="checkbox" data-ch="transporte-activo" ${S.gastos.transporte.activo ? "checked" : ""}> Sumar transporte por cada día que se anotan compras</label>
+        <div class="dos">
+          <label>Litros de gasolina<input inputmode="decimal" value="${cant(S.gastos.transporte.litros)}" data-in="transporte" data-campo="litros"></label>
+          <label>${C.MONEDA} por litro<input inputmode="decimal" value="${cant(S.gastos.transporte.precio)}" data-in="transporte" data-campo="precio"></label>
+        </div>
+        <p class="sub" id="texto-transporte">${textoTransporte()}</p>
+        <hr>
+        <b>🏠 Gastos fijos por mes</b>
+        <p class="sub">Monto aproximado de cada mes. Cuando llegue la factura real, anótala en Caja → “Anotar gasto” y reemplaza al estimado de ese mes.</p>
+        <div class="tabla-gastos">
+          ${S.gastos.fijos.map((f, k) => `
+          <input value="${esc(f.nombre)}" placeholder="Nombre" data-in="gasto-fijo" data-k="${k}" data-campo="nombre">
+          <input inputmode="decimal" value="${num(f.mensual) ? cant(f.mensual) : ""}" placeholder="${C.MONEDA} / mes" data-in="gasto-fijo" data-k="${k}" data-campo="mensual">
+          <button class="quitar" data-a="gasto-quitar" data-k="${k}" aria-label="Quitar">✕</button>`).join("")}
+        </div>
+        <button class="link" data-a="gasto-agregar">➕ Agregar gasto fijo</button>
+      </div>
+
       <h2>Precios sugeridos</h2>
       <div class="panel">
         <p class="sub">Al anotar una compra, la app sugiere el precio de venta: costo ÷ (1 − merma) ÷ (1 − margen), redondeado. El margen es lo que ganas sobre el precio de venta. Se comparten con todos los dispositivos de la tienda.</p>
         <div class="tabla-margenes">
           <span></span><b>Margen %</b><b>Merma %</b>
-          ${listaCategorias().map((c) => { const m = margenDe(c); return `
+          ${listaCategorias(false).map((c) => { const m = margenDe(c); return `
           <span>${esc(c)}<br><small class="sub" id="ej-${esc(c)}">${esc(ejemploMargen(c))}</small></span>
           <input inputmode="decimal" value="${cant(m.margen)}" data-in="margen" data-cat="${esc(c)}" data-campo="margen">
           <input inputmode="decimal" value="${cant(m.merma)}" data-in="margen" data-cat="${esc(c)}" data-campo="merma">`; }).join("")}
@@ -1098,6 +1299,14 @@
 
     // Productos
     "nuevo-prod": () => modalProducto(null),
+    "nuevo-material": () => modalProducto(null, true),
+    "ver-materiales": (el) => { S.verMateriales = el.dataset.v === "1"; S.filtro = ""; render(); },
+    "falta": async (el) => {
+      const p = prod(el.dataset.id);
+      await guardarProducto({ ...p, falta: !p.falta });
+      await recargar(); programarSync(); render();
+      toast(p.falta ? `${p.nombre}: ya no falta` : `${p.nombre} anotado en “Falta comprar”`);
+    },
     "editar-prod": (el) => modalProducto(prod(el.dataset.id)),
     "elegir-emoji": (el) => {
       document.querySelectorAll(".em").forEach((b) => b.classList.remove("activo"));
@@ -1119,6 +1328,21 @@
     "ejemplos": () => cargarEjemplos(),
 
     // Caja
+    "nuevo-gasto": () => modalGasto(),
+    "guardar-gasto": async () => {
+      const monto = num($("#g-monto").value);
+      if (monto <= 0) return toast("Escribe el monto", "error");
+      const sel = $("#g-fijo").value;
+      const fijo = sel !== "otro";
+      await guardarOperacion("gasto", [], { total: monto, nota: $("#g-nota").value.trim(), gasto_id: fijo ? sel : null, gasto_mes: fijo ? $("#g-mes").value : null });
+      cerrarModal(); toast("Gasto anotado ✓"); render();
+    },
+    "gasto-agregar": () => { S.gastos.fijos.push({ id: DB.nuevoId(), nombre: "", mensual: 0 }); guardarGastosLuego(); render(); },
+    "gasto-quitar": (el) => {
+      const f = S.gastos.fijos[+el.dataset.k];
+      if (f.nombre && !confirm(`¿Quitar el gasto fijo “${f.nombre}”?`)) return;
+      S.gastos.fijos.splice(+el.dataset.k, 1); guardarGastosLuego(); render();
+    },
     "periodo": (el) => { S.periodo = el.dataset.v; render(); },
     "anular": async (el) => {
       const o = S.operaciones.find((x) => x.id === el.dataset.id);
@@ -1165,6 +1389,12 @@
     "ed-nombre": (el) => { S.editor.lineas[el.dataset.k].nombre_nuevo = el.value; },
     "ed-cant": (el) => { S.editor.lineas[el.dataset.k].cantidad = el.value; actualizarLineaEditor(+el.dataset.k); },
     "ed-costo": (el) => { S.editor.lineas[el.dataset.k].costo = el.value; actualizarLineaEditor(+el.dataset.k); },
+    "transporte": (el) => { S.gastos.transporte[el.dataset.campo] = Math.max(0, num(el.value)); guardarGastosLuego(); actualizarTextoTransporte(); },
+    "gasto-fijo": (el) => {
+      const f = S.gastos.fijos[+el.dataset.k];
+      f[el.dataset.campo] = el.dataset.campo === "mensual" ? Math.max(0, num(el.value)) : el.value;
+      guardarGastosLuego();
+    },
     "ed-precio": (el) => { S.editor.lineas[el.dataset.k].precio = el.value; actualizarLineaEditor(+el.dataset.k); },
     "margen": (el) => {
       const M = S.margenes, cat = el.dataset.cat;
@@ -1188,8 +1418,11 @@
       pintarEditor();
     },
     "ed-unidad": (el) => { S.editor.lineas[el.dataset.k].unidad = el.value; actualizarLineaEditor(+el.dataset.k); },
-    "ed-cat": (el) => { S.editor.lineas[el.dataset.k].categoria = el.value; actualizarLineaEditor(+el.dataset.k); },
+    "ed-cat": (el) => { S.editor.lineas[el.dataset.k].categoria = el.value; pintarEditor(); },
     "poco-stock": (el) => { S.soloPocoStock = el.checked; render(); },
+    "p-mat": (el) => { document.querySelector(".caja-modal").classList.toggle("es-mat", el.checked); },
+    "transporte-activo": (el) => { S.gastos.transporte.activo = el.checked; guardarGastosLuego(); actualizarTextoTransporte(); },
+    "g-fijo": (el) => { S.gastos_sel = el.value; $("#g-mes-caja").hidden = el.value === "otro"; },
     "o-prev": () => { const u = $("#o-u"); if (u) u.textContent = $("#p-unidad").value; vistaPreviaDescuento(); },
   };
 
