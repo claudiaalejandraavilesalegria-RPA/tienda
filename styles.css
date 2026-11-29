@@ -1,8 +1,11 @@
 /* ============ Tienda: estilos simples, botones grandes ============ */
 :root {
+  /* Marca El Toro Español */
+  --marca: #D7121C; --marca-osc: #A50D15; --marca-claro: #FDE7E8;
+  --oro: #FFD400; --oro-claro: #FFF6CC; --marino: #0B1A3A;
   --verde: #1f7a4d; --verde-claro: #e3f2ea; --rojo: #c0392b; --rojo-claro: #fbe9e7;
   --azul: #1f5f99; --azul-claro: #e6eff8; --amarillo: #b7791f; --amarillo-claro: #fdf3dc;
-  --fondo: #f4f6f3; --tarjeta: #ffffff; --texto: #1d2420; --suave: #66706a; --borde: #dde3df;
+  --fondo: #FBF7EE; --tarjeta: #ffffff; --texto: #0B1A3A; --suave: #5f6577; --borde: #E9E1D0;
   --radio: 14px; --tabs: 68px;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -24,10 +27,14 @@ small, .sub { color: var(--suave); }
 /* Cabecera */
 .cabecera {
   position: sticky; top: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between;
-  padding: calc(10px + env(safe-area-inset-top)) 14px 10px; background: var(--verde); color: #fff;
+  padding: calc(6px + env(safe-area-inset-top)) 12px 6px; background: #fff; color: var(--marino);
+  box-shadow: inset 0 -4px 0 var(--marca), inset 0 -8px 0 var(--oro), 0 2px 8px rgba(11,26,58,.08);
+  padding-bottom: 12px;
 }
-.cabecera h1 { margin: 0; font-size: 1.25rem; }
-.sync { border: 0; border-radius: 99px; padding: 6px 12px; font-size: 0.85rem; font-weight: 600; background: #fff; }
+.cabecera h1 { margin: 0; line-height: 0; }
+.cabecera .logo { height: 48px; width: auto; display: block; }
+.oculto { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.sync { border: 1.5px solid var(--borde); border-radius: 99px; padding: 6px 12px; font-size: 0.85rem; font-weight: 700; background: #fff; }
 .sync.verde { color: var(--verde); } .sync.amarillo { color: var(--amarillo); }
 .sync.gris { color: var(--suave); } .sync.azul { color: var(--azul); }
 
@@ -43,8 +50,8 @@ main { padding: 12px; max-width: 1100px; margin: 0 auto; }
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
 }
 .tabs button span { font-size: 0.75rem; color: var(--suave); }
-.tabs button.activo { background: var(--verde-claro); }
-.tabs button.activo span { color: var(--verde); font-weight: 700; }
+.tabs button.activo { background: var(--oro-claro); box-shadow: inset 0 3px 0 var(--marca); }
+.tabs button.activo span { color: var(--marca); font-weight: 800; }
 .badge {
   position: absolute; top: 6px; right: calc(50% - 22px); background: var(--rojo); color: #fff;
   font-style: normal; font-size: 0.7rem; font-weight: 700; border-radius: 99px; min-width: 18px; padding: 1px 5px;
@@ -52,13 +59,14 @@ main { padding: 12px; max-width: 1100px; margin: 0 auto; }
 
 /* Botones */
 .btn {
-  border: 0; border-radius: var(--radio); background: var(--verde); color: #fff; font-weight: 700;
+  border: 0; border-radius: var(--radio); background: var(--marca); color: #fff; font-weight: 800;
+  box-shadow: 0 3px 0 var(--marca-osc);
   padding: 12px 18px; min-height: 48px; cursor: pointer;
 }
-.btn.sec { background: #fff; color: var(--texto); border: 1.5px solid var(--borde); }
+.btn.sec { background: #fff; color: var(--marino); border: 1.5px solid var(--borde); box-shadow: none; }
 .btn.grande { font-size: 1.15rem; flex: 1; }
 .btn.enorme { width: 100%; font-size: 1.4rem; padding: 26px; margin-bottom: 10px; }
-.btn.rojo { background: var(--rojo); }
+.btn.rojo { background: var(--marino); box-shadow: 0 3px 0 #000; }
 .btn.ancho { width: 100%; margin-top: 8px; }
 .btn:disabled { opacity: 0.5; }
 .btn:active, .tarjeta:active { transform: scale(0.97); }
@@ -76,7 +84,7 @@ main { padding: 12px; max-width: 1100px; margin: 0 auto; }
 .fila-b input { flex: 1; }
 .chips { display: flex; gap: 8px; overflow-x: auto; padding: 10px 0; }
 .chip { border: 1.5px solid var(--borde); background: #fff; border-radius: 99px; padding: 8px 14px; white-space: nowrap; }
-.chip.activo { background: var(--verde); border-color: var(--verde); color: #fff; font-weight: 700; }
+.chip.activo { background: var(--marca); border-color: var(--marca); color: #fff; font-weight: 800; }
 
 /* Grilla de productos */
 .grilla { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 10px; }
@@ -86,7 +94,7 @@ main { padding: 12px; max-width: 1100px; margin: 0 auto; }
 }
 .tarjeta .emoji { font-size: 2.6rem; line-height: 1.1; }
 .tarjeta .nombre { font-weight: 700; font-size: 0.95rem; }
-.tarjeta .precio { font-size: 0.9rem; color: var(--verde); font-weight: 700; }
+.tarjeta .precio { font-size: 0.9rem; color: var(--marca); font-weight: 800; }
 .tarjeta .stock { font-size: 0.75rem; color: var(--suave); }
 .stock.bajo, .stock-m.bajo { color: var(--rojo); font-weight: 700; }
 
@@ -94,7 +102,7 @@ main { padding: 12px; max-width: 1100px; margin: 0 auto; }
 .espacio-carrito { height: 220px; }
 .carrito {
   position: fixed; left: 0; right: 0; bottom: calc(var(--tabs) + env(safe-area-inset-bottom)); z-index: 15;
-  background: #fff; border-top: 2px solid var(--verde); box-shadow: 0 -4px 14px rgba(0,0,0,.08); padding: 10px 12px;
+  background: #fff; border-top: 4px solid var(--oro); box-shadow: 0 -4px 14px rgba(0,0,0,.08); padding: 10px 12px;
 }
 .carrito.vacio-c { border-top-color: var(--borde); }
 .carrito .items { max-height: 32vh; overflow-y: auto; }
@@ -121,7 +129,8 @@ main { padding: 12px; max-width: 1100px; margin: 0 auto; }
 .derecha { text-align: right; }
 .emoji-m { font-size: 1.8rem; }
 .stock-m { font-weight: 700; font-size: 1.1rem; text-align: right; }
-.vacio { text-align: center; color: var(--suave); padding: 24px 10px; }
+.vacio { text-align: center; color: var(--suave); padding: 150px 10px 24px;
+  background: url(toro.webp) no-repeat center 12px / auto 130px; }
 .check { display: flex; align-items: center; gap: 8px; margin: 4px 4px 10px; }
 .check input { width: 22px; height: 22px; }
 
@@ -155,11 +164,11 @@ main { padding: 12px; max-width: 1100px; margin: 0 auto; }
 .botones-rapidos { display: flex; flex-wrap: wrap; gap: 8px; }
 .botones-rapidos .btn { flex: 1 1 70px; }
 .calculo { font-size: 1.15rem; font-weight: 700; min-height: 1.4em; }
-.total-grande { font-size: 2rem; font-weight: 800; text-align: center; color: var(--verde); margin: 10px 0; }
+.total-grande { font-size: 2.1rem; font-weight: 900; text-align: center; color: var(--marca); margin: 10px 0; }
 .dos { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .emojis { display: flex; flex-wrap: wrap; gap: 4px; }
 .em { width: 44px; height: 44px; font-size: 1.5rem; border: 1.5px solid transparent; border-radius: 10px; background: var(--fondo); }
-.em.activo { border-color: var(--verde); background: var(--verde-claro); }
+.em.activo { border-color: var(--marca); background: var(--oro-claro); }
 .caja-stock { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: var(--fondo); padding: 10px; border-radius: 12px; }
 audio { width: 100%; margin: 6px 0; }
 .transcripcion { background: var(--fondo); padding: 10px; border-radius: 12px; font-style: italic; }
@@ -171,6 +180,13 @@ audio { width: 100%; margin: 6px 0; }
 .ayuda p { margin: 6px 0; }
 
 /* Avisos */
-#toasts { position: fixed; top: calc(64px + env(safe-area-inset-top)); left: 0; right: 0; z-index: 60; display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none; }
-.toast { background: var(--verde); color: #fff; padding: 10px 16px; border-radius: 12px; font-weight: 600; max-width: 90%; box-shadow: 0 4px 12px rgba(0,0,0,.15); }
-.toast.error { background: var(--rojo); } .toast.info { background: var(--azul); }
+#toasts { position: fixed; top: calc(76px + env(safe-area-inset-top)); left: 0; right: 0; z-index: 60; display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none; }
+.toast { background: var(--marino); color: #fff; padding: 10px 16px; border-radius: 12px; font-weight: 600; max-width: 90%; box-shadow: 0 4px 12px rgba(0,0,0,.15); }
+.toast.error { background: var(--marca); } .toast.info { background: var(--azul); }
+
+/* Detalles de marca */
+h2 { color: var(--marino); }
+.cuadro.azul { background: var(--oro-claro); color: var(--marino); }
+.btn.enorme { background: linear-gradient(180deg, #E8202A, var(--marca)); font-size: 1.5rem; }
+.grabando .punto { background: var(--marca); }
+.panel.centro { border: 2px dashed var(--oro); }

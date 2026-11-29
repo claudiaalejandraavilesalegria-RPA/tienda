@@ -3,11 +3,11 @@
 //  IMPORTANTE: cada vez que cambies un archivo de la app, sube el número
 //  de VERSION (ej. "tienda-v2") para que los dispositivos se actualicen.
 // =====================================================================
-const VERSION = "tienda-v3";
+const VERSION = "tienda-v4";
 const ARCHIVOS = [
   "./", "./index.html", "./styles.css", "./config.js", "./db.js", "./audio.js",
   "./sync.js", "./app.js", "./manifest.json",
-  "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png",
+  "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png", "./logo.png", "./toro.webp",
 ];
 
 self.addEventListener("install", (e) => {

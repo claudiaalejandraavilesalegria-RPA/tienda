@@ -8,7 +8,7 @@
 window.CONFIG = {
   SUPABASE_URL: "https://ngngobeqrzexzfiqefva.supabase.co",
   SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5nbmdvYmVxcnpleHpmaXFlZnZhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5NTk1MTMsImV4cCI6MjExMTUzNTUxM30.26LDIL40P7qxJ562GsLVx2Mt5bnrSW_wZ2XFrOPVIC0",
-  NOMBRE_TIENDA: "Mi Tienda",
+  NOMBRE_TIENDA: "El Toro Español",
   MONEDA: "Bs",
   // Cada cuántos minutos intenta sincronizar si hay internet
   MINUTOS_SYNC: 2,
