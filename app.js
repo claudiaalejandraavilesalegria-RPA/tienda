@@ -1,0 +1,926 @@
+// =====================================================================
+//  App de la tienda: pantallas y lógica.
+//  Todo funciona sin internet; la sincronización ocurre sola cuando hay.
+// =====================================================================
+(function () {
+  const C = window.CONFIG;
+  const DIVISIBLES = ["kg", "litro", "libra"];
+  const UNIDADES = ["unidad", "kg", "libra", "litro", "paquete", "docena", "bolsa", "caja"];
+  const EMOJIS = ["🍌", "🍊", "🍎", "🍋", "🍇", "🍉", "🍍", "🥭", "🍓", "🥑", "🥔", "🧅", "🍅", "🥕", "🥬", "🌶️", "🧄", "🌽", "🥒", "🫑", "🥚", "🍞", "🍚", "🍬", "🧂", "☕", "🍝", "🛢️", "🥛", "🧀", "🧴", "🧻", "🧼", "🧽", "🪥", "🕯️", "🥤", "🍫", "📦"];
+
+  const S = {
+    productos: [], operaciones: [], lineas: [], audios: [],
+    stock: new Map(), vista: "vender", carrito: [], filtro: "", categoria: "Todas",
+    periodo: "hoy", soloPocoStock: false, editor: null, sesion: null,
+    estadoSync: { texto: "", tipo: "gris" }, dispositivo: "",
+  };
+
+  // ---------------- Utilidades ----------------
+  const $ = (s) => document.querySelector(s);
+  const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmtDinero = new Intl.NumberFormat("es-BO", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const bs = (n) => `${C.MONEDA} ${fmtDinero.format(Number(n) || 0)}`;
+  const cant = (n) => {
+    const x = Math.round((Number(n) || 0) * 1000) / 1000;
+    return String(x).replace(".", ",");
+  };
+  const num = (t) => {
+    const x = parseFloat(String(t ?? "").trim().replace(",", "."));
+    return Number.isFinite(x) ? x : 0;
+  };
+  const redondear = (n, d = 2) => Math.round(n * 10 ** d) / 10 ** d;
+  const ahora = () => new Date().toISOString();
+  const normal = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").trim();
+  const prod = (id) => S.productos.find((p) => p.id === id);
+  const esDivisible = (p) => p && DIVISIBLES.includes(p.unidad);
+  const hora = (iso) => new Date(iso).toLocaleTimeString("es-BO", { hour: "2-digit", minute: "2-digit" });
+  const fechaCorta = (iso) => new Date(iso).toLocaleDateString("es-BO", { day: "2-digit", month: "2-digit" });
+
+  function toast(texto, tipo = "ok") {
+    const t = document.createElement("div");
+    t.className = `toast ${tipo}`;
+    t.textContent = texto;
+    $("#toasts").appendChild(t);
+    setTimeout(() => t.remove(), 2800);
+  }
+
+  // ---------------- Datos ----------------
+  async function recargar() {
+    const [productos, operaciones, lineas, audios] = await Promise.all([
+      DB.todos("productos"), DB.todos("operaciones"), DB.todos("lineas"), DB.todos("audios"),
+    ]);
+    productos.sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+    operaciones.sort((a, b) => (a.fecha < b.fecha ? 1 : -1));
+    audios.sort((a, b) => (a.fecha < b.fecha ? 1 : -1));
+    Object.assign(S, { productos, operaciones, lineas, audios });
+    calcularStock();
+  }
+
+  function calcularStock() {
+    const ops = new Map(S.operaciones.map((o) => [o.id, o]));
+    const stock = new Map();
+    for (const l of S.lineas) {
+      const o = ops.get(l.operacion_id);
+      if (!o || o.anulada) continue;
+      const signo = o.tipo === "venta" ? -1 : 1;
+      stock.set(l.producto_id, (stock.get(l.producto_id) || 0) + signo * num(l.cantidad));
+    }
+    S.stock = stock;
+  }
+
+  const stockDe = (id) => redondear(S.stock.get(id) || 0, 3);
+
+  function ultimoCosto(productoId) {
+    const ops = new Map(S.operaciones.map((o) => [o.id, o]));
+    let mejor = null;
+    for (const l of S.lineas) {
+      if (l.producto_id !== productoId) continue;
+      const o = ops.get(l.operacion_id);
+      if (!o || o.tipo !== "compra" || o.anulada) continue;
+      if (!mejor || o.fecha > mejor.fecha) mejor = { fecha: o.fecha, costo: num(l.precio_unitario) };
+    }
+    return mejor ? mejor.costo : null;
+  }
+
+  async function guardarOperacion(tipo, items, extra = {}) {
+    const id = DB.nuevoId();
+    const t = ahora();
+    const lineas = items.map((it) => ({
+      id: DB.nuevoId(), operacion_id: id, producto_id: it.producto_id,
+      cantidad: redondear(it.cantidad, 3), precio_unitario: redondear(it.precio_unitario, 4),
+      subtotal: redondear(it.subtotal, 2), updated_at: t, _pend: 1,
+    }));
+    const total = redondear(lineas.reduce((s, l) => s + l.subtotal, 0), 2);
+    const op = {
+      id, tipo, fecha: t, total, pago: extra.pago ?? null, nota: extra.nota || null,
+      origen: extra.origen || "manual", dispositivo: S.dispositivo, anulada: false, updated_at: t, _pend: 1,
+    };
+    await DB.guardar({ operaciones: [op], lineas });
+    await recargar();
+    programarSync();
+    return op;
+  }
+
+  async function guardarProducto(p) {
+    const fila = { ...p, updated_at: ahora(), _pend: 1 };
+    await DB.guardar({ productos: [fila] });
+    return fila;
+  }
+
+  // ---------------- Sincronización ----------------
+  let temporizadorSync = null;
+  function programarSync() {
+    clearTimeout(temporizadorSync);
+    temporizadorSync = setTimeout(() => sincronizar(true), 3000);
+  }
+
+  async function contarPendientes() {
+    const [a, b, c] = await Promise.all([DB.pendientes("productos"), DB.pendientes("operaciones"), DB.pendientes("lineas")]);
+    return a.length + b.length + c.length;
+  }
+
+  async function actualizarIndicador() {
+    const pend = await contarPendientes();
+    const audios = S.audios.filter((a) => a.estado === "grabado").length;
+    let texto, tipo;
+    if (!navigator.onLine) { texto = pend ? `Sin internet · ${pend} por subir` : "Sin internet"; tipo = "gris"; }
+    else if (Sync.ocupado()) { texto = "Sincronizando…"; tipo = "azul"; }
+    else if (!S.sesion) { texto = "Sin sesión"; tipo = "amarillo"; }
+    else if (pend || audios) { texto = `${pend + audios} pendientes`; tipo = "amarillo"; }
+    else { texto = "Al día"; tipo = "verde"; }
+    S.estadoSync = { texto, tipo };
+    const el = $("#sync");
+    if (el) { el.className = `sync ${tipo}`; el.textContent = texto; }
+  }
+
+  async function sincronizar(silencioso = false) {
+    if (!S.sesion) { await actualizarIndicador(); return; }
+    const pintar = setTimeout(actualizarIndicador, 0);
+    const r = await Sync.sincronizar(() =>
+      S.productos.filter((p) => p.activo !== false).map((p) => ({ id: p.id, nombre: p.nombre, unidad: p.unidad, sinonimos: p.sinonimos || [] }))
+    );
+    clearTimeout(pintar);
+    if (r.omitido) return;
+    await recargar();
+    if (r.error) {
+      if (!silencioso) toast(r.error, "error");
+    } else {
+      if (!silencioso) toast("Sincronizado ✓");
+      if (r.audios) toast(`${r.audios} compra(s) por audio lista(s) para revisar`, "info");
+    }
+    render();
+  }
+
+  // ---------------- Estructura ----------------
+  function render() {
+    document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("activo", b.dataset.vista === S.vista));
+    const vistas = { vender: vVender, compras: vCompras, productos: vProductos, caja: vCaja, ajustes: vAjustes };
+    $("#vista").innerHTML = vistas[S.vista]();
+    const badge = S.audios.filter((a) => a.estado === "borrador").length;
+    const b = document.querySelector('.tabs [data-vista="compras"] .badge');
+    if (b) { b.textContent = badge; b.hidden = !badge; }
+    actualizarIndicador();
+  }
+
+  function abrirModal(html, clase = "") {
+    $("#modal").innerHTML = `<div class="fondo" data-a="cerrar-fondo"></div><div class="caja-modal ${clase}">${html}</div>`;
+    $("#modal").hidden = false;
+    document.body.classList.add("con-modal");
+  }
+  function cerrarModal() {
+    $("#modal").hidden = true;
+    $("#modal").innerHTML = "";
+    document.body.classList.remove("con-modal");
+  }
+
+  // ================= VENDER =================
+  function categorias() {
+    const set = new Set(S.productos.filter((p) => p.activo !== false).map((p) => p.categoria || "Otros"));
+    return ["Todas", ...[...set].sort()];
+  }
+
+  function vVender() {
+    const f = normal(S.filtro);
+    const lista = S.productos.filter((p) =>
+      p.activo !== false &&
+      (S.categoria === "Todas" || (p.categoria || "Otros") === S.categoria) &&
+      (!f || normal(p.nombre).includes(f) || (p.sinonimos || []).some((s) => normal(s).includes(f)))
+    );
+    const total = S.carrito.reduce((s, i) => s + i.subtotal, 0);
+
+    return `
+      <div class="buscador">
+        <input type="search" placeholder="🔍 Buscar producto" value="${esc(S.filtro)}" data-in="filtro">
+      </div>
+      <div class="chips">${categorias().map((c) => `<button class="chip ${c === S.categoria ? "activo" : ""}" data-a="categoria" data-v="${esc(c)}">${esc(c)}</button>`).join("")}</div>
+      ${!S.productos.length ? `<div class="vacio">Todavía no hay productos.<br><button class="btn" data-a="ir" data-v="productos">➕ Agregar productos</button></div>` : ""}
+      <div class="grilla">
+        ${lista.map((p) => {
+          const st = stockDe(p.id);
+          const poco = st <= num(p.stock_minimo);
+          return `<button class="tarjeta" data-a="agregar" data-id="${p.id}">
+            <span class="emoji">${esc(p.emoji || "📦")}</span>
+            <span class="nombre">${esc(p.nombre)}</span>
+            <span class="precio">${num(p.precio_venta) ? `${bs(p.precio_venta)}<small>/${esc(p.unidad)}</small>` : `<span class="aviso">⚠️ sin precio</span>`}</span>
+            <span class="stock ${poco ? "bajo" : ""}">Hay ${cant(st)}</span>
+          </button>`;
+        }).join("")}
+      </div>
+      <div class="espacio-carrito"></div>
+      <div class="carrito ${S.carrito.length ? "" : "vacio-c"}">
+        ${S.carrito.length ? `
+          <div class="items">
+            ${S.carrito.map((it, k) => {
+              const p = prod(it.producto_id);
+              return `<div class="item">
+                <span class="i-nombre">${esc(p?.emoji || "")} ${esc(p?.nombre || "?")}</span>
+                <span class="i-controles">
+                  <button class="mini" data-a="menos" data-k="${k}">−</button>
+                  <button class="i-cant" data-a="editar-item" data-k="${k}">${cant(it.cantidad)} ${esc(p?.unidad === "unidad" ? "" : p?.unidad || "")}</button>
+                  <button class="mini" data-a="mas" data-k="${k}">+</button>
+                </span>
+                <span class="i-sub">${bs(it.subtotal)}</span>
+              </div>`;
+            }).join("")}
+          </div>
+          <div class="pie-carrito">
+            <button class="btn sec" data-a="vaciar">Borrar</button>
+            <button class="btn grande" data-a="cobrar">Cobrar ${bs(total)}</button>
+          </div>` : `<div class="pista">Toca un producto para venderlo</div>`}
+      </div>`;
+  }
+
+  function agregarAlCarrito(p, cantidad) {
+    const precio = num(p.precio_venta);
+    const existente = S.carrito.find((i) => i.producto_id === p.id);
+    if (existente) {
+      existente.cantidad = redondear(existente.cantidad + cantidad, 3);
+      existente.subtotal = redondear(existente.cantidad * precio, 2);
+    } else {
+      S.carrito.push({ producto_id: p.id, cantidad, precio_unitario: precio, subtotal: redondear(cantidad * precio, 2) });
+    }
+    render();
+  }
+
+  function modalCantidad(p, k = null) {
+    const actual = k !== null ? S.carrito[k].cantidad : 0;
+    const precio = num(p.precio_venta);
+    abrirModal(`
+      <h2>${esc(p.emoji || "")} ${esc(p.nombre)}</h2>
+      <p class="sub">${bs(precio)} por ${esc(p.unidad)}</p>
+      ${esDivisible(p) ? `
+      <h3>¿Cuánto?</h3>
+      <div class="botones-rapidos">
+        ${[0.25, 0.5, 1, 2, 5].map((q) => `<button class="btn sec" data-a="cant-rapida" data-v="${q}">${q === 0.25 ? "¼" : q === 0.5 ? "½" : q} ${esc(p.unidad)}</button>`).join("")}
+      </div>
+      <h3>…o por plata</h3>
+      <div class="botones-rapidos">
+        ${[1, 2, 5, 10, 20].map((m) => `<button class="btn sec" data-a="monto-rapido" data-v="${m}">${C.MONEDA} ${m}</button>`).join("")}
+      </div>` : ""}
+      <label>Cantidad (${esc(p.unidad)})
+        <input id="m-cant" inputmode="decimal" value="${actual ? cant(actual) : ""}" placeholder="0" data-in="m-cant">
+      </label>
+      <p class="calculo" id="m-calc">${actual ? `= ${bs(actual * precio)}` : ""}</p>
+      <div class="acciones">
+        <button class="btn sec" data-a="cerrar">Cancelar</button>
+        <button class="btn" data-a="cant-ok" data-id="${p.id}" ${k !== null ? `data-k="${k}"` : ""}>Listo</button>
+      </div>`);
+    setTimeout(() => $("#m-cant")?.focus(), 50);
+  }
+
+  function modalCobrar() {
+    const total = redondear(S.carrito.reduce((s, i) => s + i.subtotal, 0), 2);
+    const billetes = [10, 20, 50, 100, 200].filter((b) => b >= total);
+    abrirModal(`
+      <h2>Cobrar</h2>
+      <div class="total-grande">${bs(total)}</div>
+      <h3>¿Con cuánto paga?</h3>
+      <div class="botones-rapidos">
+        <button class="btn sec" data-a="pago-rapido" data-v="${total}">Exacto</button>
+        ${billetes.map((b) => `<button class="btn sec" data-a="pago-rapido" data-v="${b}">${C.MONEDA} ${b}</button>`).join("")}
+      </div>
+      <label>Pagó con<input id="m-pago" inputmode="decimal" placeholder="opcional" data-in="m-pago"></label>
+      <p class="calculo" id="m-cambio"></p>
+      <div class="acciones">
+        <button class="btn sec" data-a="cerrar">Volver</button>
+        <button class="btn grande" data-a="confirmar-venta">✓ Vender</button>
+      </div>`);
+  }
+
+  function mostrarCambio() {
+    const total = S.carrito.reduce((s, i) => s + i.subtotal, 0);
+    const pago = num($("#m-pago")?.value);
+    const el = $("#m-cambio");
+    if (!el) return;
+    if (!pago) { el.textContent = ""; return; }
+    const cambio = redondear(pago - total, 2);
+    el.innerHTML = cambio >= 0 ? `Cambio: <b>${bs(cambio)}</b>` : `<span class="aviso">Faltan ${bs(-cambio)}</span>`;
+  }
+
+  // ================= COMPRAS =================
+  let relojGrabacion = null;
+
+  function vCompras() {
+    const grabando = Grabadora.grabando();
+    const compras = S.operaciones.filter((o) => o.tipo === "compra" && !o.anulada).slice(0, 15);
+    const audios = S.audios;
+    return `
+      <div class="panel centro">
+        ${grabando ? `
+          <div class="grabando"><span class="punto"></span> Grabando <b id="reloj">0:00</b></div>
+          <p class="sub">Di qué compraste, cuánto y cuánto pagaste.<br>Ej: “dos arrobas de papa a 120 bolivianos”.</p>
+          <div class="acciones">
+            <button class="btn sec" data-a="cancelar-grab">Cancelar</button>
+            <button class="btn grande rojo" data-a="terminar-grab">⏹ Terminar</button>
+          </div>` : `
+          <button class="btn enorme" data-a="grabar">🎤 Grabar compra</button>
+          <button class="btn sec ancho" data-a="compra-manual">✍️ Anotar compra a mano</button>`}
+      </div>
+
+      ${audios.length ? `<h2>Audios</h2>
+      <div class="lista">
+        ${audios.map((a) => `
+          <div class="fila">
+            <div>
+              <b>${fechaCorta(a.fecha)} ${hora(a.fecha)}</b> · ${a.segundos || 0} s<br>
+              <small>${a.estado === "borrador" ? "✅ Listo para revisar"
+                : a.error ? `⏳ ${esc(a.error)}` : "⏳ Esperando internet para procesar"}</small>
+            </div>
+            <div class="fila-acciones">
+              ${a.estado === "borrador" ? `<button class="btn" data-a="revisar" data-id="${a.id}">Revisar</button>`
+                : `<button class="btn sec" data-a="manual-audio" data-id="${a.id}">Escuchar y anotar</button>`}
+            </div>
+          </div>`).join("")}
+      </div>` : ""}
+
+      <h2>Últimas compras</h2>
+      ${compras.length ? `<div class="lista">${compras.map(filaOperacion).join("")}</div>` : `<p class="vacio">Todavía no hay compras.</p>`}`;
+  }
+
+  async function empezarGrabacion() {
+    try {
+      await Grabadora.empezar();
+    } catch (e) {
+      toast("No se pudo usar el micrófono. Revisa los permisos.", "error");
+      return;
+    }
+    render();
+    relojGrabacion = setInterval(() => {
+      const s = Grabadora.segundos();
+      const el = $("#reloj");
+      if (el) el.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+      if (s >= 180) terminarGrabacion(); // máximo 3 minutos
+    }, 500);
+  }
+
+  async function terminarGrabacion() {
+    clearInterval(relojGrabacion);
+    const r = await Grabadora.terminar();
+    if (r && r.segundos >= 1) {
+      await DB.guardar({ audios: [{ id: DB.nuevoId(), fecha: ahora(), segundos: r.segundos, blob: r.blob, estado: "grabado", error: null }] });
+      toast(navigator.onLine ? "Audio guardado. Procesando…" : "Audio guardado. Se procesará cuando haya internet.");
+      await recargar();
+      sincronizar(true);
+    }
+    render();
+  }
+
+  // ----- Editor de compra (desde audio o a mano) -----
+  function abrirEditor(audio = null) {
+    const b = audio?.borrador;
+    const lineas = b ? (b.items || []).map((it) => {
+      const p = it.producto_id ? prod(it.producto_id) : null;
+      return {
+        producto_id: p ? p.id : "nuevo",
+        nombre_nuevo: it.nombre_sugerido || it.nombre_dicho || "",
+        nombre_dicho: it.nombre_dicho || "",
+        unidad: p ? p.unidad : (UNIDADES.includes(it.unidad) ? it.unidad : "unidad"),
+        cantidad: cant(it.cantidad), costo: it.costo_total ? cant(it.costo_total) : "",
+        duda: it.duda || "",
+      };
+    }) : [];
+    if (!lineas.length) lineas.push(lineaVacia());
+    S.editor = { audioId: audio?.id || null, transcripcion: b?.transcripcion || "", nota: b?.proveedor || "", lineas, conBlob: !!audio?.blob };
+    pintarEditor();
+  }
+
+  const lineaVacia = () => ({ producto_id: "", nombre_nuevo: "", nombre_dicho: "", unidad: "unidad", cantidad: "", costo: "", duda: "" });
+
+  function pintarEditor() {
+    const E = S.editor;
+    const audio = E.audioId ? S.audios.find((a) => a.id === E.audioId) : null;
+    const opciones = (sel) => `
+      <option value="" ${!sel ? "selected" : ""}>— Elegir producto —</option>
+      <option value="nuevo" ${sel === "nuevo" ? "selected" : ""}>➕ Producto nuevo</option>
+      ${S.productos.map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})</option>`).join("")}`;
+
+    abrirModal(`
+      <h2>${E.audioId ? "Revisar compra" : "Anotar compra"}</h2>
+      ${audio?.blob ? `<audio controls src="${URL.createObjectURL(audio.blob)}"></audio>` : ""}
+      ${E.transcripcion ? `<p class="transcripcion">“${esc(E.transcripcion)}”</p>` : ""}
+      <div class="lineas-editor">
+        ${E.lineas.map((l, k) => `
+          <div class="linea-ed">
+            ${l.nombre_dicho ? `<div class="dicho">Dijo: “${esc(l.nombre_dicho)}”</div>` : ""}
+            <select data-ch="ed-prod" data-k="${k}">${opciones(l.producto_id)}</select>
+            ${l.producto_id === "nuevo" ? `
+              <div class="dos">
+                <input placeholder="Nombre del producto" value="${esc(l.nombre_nuevo)}" data-in="ed-nombre" data-k="${k}">
+                <select data-ch="ed-unidad" data-k="${k}">${UNIDADES.map((u) => `<option ${u === l.unidad ? "selected" : ""}>${u}</option>`).join("")}</select>
+              </div>` : ""}
+            <div class="dos">
+              <label>Cantidad<input inputmode="decimal" value="${esc(l.cantidad)}" data-in="ed-cant" data-k="${k}"></label>
+              <label>Pagó en total (${C.MONEDA})<input inputmode="decimal" value="${esc(l.costo)}" data-in="ed-costo" data-k="${k}"></label>
+            </div>
+            <div class="derivado" id="ed-der-${k}">${derivadoLinea(l)}</div>
+            ${l.duda ? `<div class="duda">❓ ${esc(l.duda)}</div>` : ""}
+            <button class="link rojo" data-a="ed-quitar" data-k="${k}">Quitar</button>
+          </div>`).join("")}
+      </div>
+      <button class="btn sec ancho" data-a="ed-agregar">➕ Otro producto</button>
+      <label>Nota (proveedor, mercado…)<input value="${esc(E.nota)}" data-in="ed-nota"></label>
+      <div class="total-grande" id="ed-total">${bs(totalEditor())}</div>
+      <div class="acciones">
+        ${E.audioId ? `<button class="btn sec rojo-t" data-a="ed-descartar">Borrar audio</button>` : `<button class="btn sec" data-a="cerrar">Cancelar</button>`}
+        <button class="btn grande" data-a="ed-guardar">✓ Guardar compra</button>
+      </div>`, "alto");
+  }
+
+  function derivadoLinea(l) {
+    const c = num(l.cantidad), t = num(l.costo);
+    if (!c || !t) return "";
+    const unidad = l.producto_id && l.producto_id !== "nuevo" ? prod(l.producto_id)?.unidad : l.unidad;
+    const unit = t / c;
+    let txt = `= ${bs(unit)} por ${esc(unidad || "unidad")}`;
+    if (l.producto_id && l.producto_id !== "nuevo") {
+      const antes = ultimoCosto(l.producto_id);
+      if (antes) {
+        const dif = (unit - antes) / antes;
+        if (Math.abs(dif) > 0.4) txt += ` <span class="aviso">⚠️ la última vez costó ${bs(antes)} (${dif > 0 ? "+" : ""}${Math.round(dif * 100)} %). ¿Está bien?</span>`;
+      }
+      const p = prod(l.producto_id);
+      if (p && num(p.precio_venta) && unit >= num(p.precio_venta)) txt += ` <span class="aviso">⚠️ cuesta más que el precio de venta (${bs(p.precio_venta)})</span>`;
+    }
+    return txt;
+  }
+
+  const totalEditor = () => S.editor.lineas.reduce((s, l) => s + num(l.costo), 0);
+
+  async function guardarCompra() {
+    const E = S.editor;
+    const validas = E.lineas.filter((l) => l.producto_id || l.nombre_nuevo);
+    if (!validas.length) return toast("Agrega al menos un producto", "error");
+    for (const l of validas) {
+      if (!l.producto_id) return toast("Elige el producto en cada línea", "error");
+      if (l.producto_id === "nuevo" && !l.nombre_nuevo.trim()) return toast("Escribe el nombre del producto nuevo", "error");
+      if (num(l.cantidad) <= 0) return toast("Revisa las cantidades", "error");
+    }
+    const items = [];
+    for (const l of validas) {
+      let p;
+      if (l.producto_id === "nuevo") {
+        // ¿Ya existe con ese nombre?
+        p = S.productos.find((x) => normal(x.nombre) === normal(l.nombre_nuevo));
+        if (!p) {
+          p = await guardarProducto({
+            id: DB.nuevoId(), nombre: l.nombre_nuevo.trim(), emoji: "📦", unidad: l.unidad,
+            precio_venta: 0, categoria: "Otros", sinonimos: [], stock_minimo: 0, activo: true,
+          });
+          S.productos.push(p);
+        }
+      } else {
+        p = prod(l.producto_id);
+        // Aprender cómo le dicen al producto
+        const dicho = normal(l.nombre_dicho);
+        if (dicho && dicho !== normal(p.nombre) && !(p.sinonimos || []).some((s) => normal(s) === dicho)) {
+          p = await guardarProducto({ ...p, sinonimos: [...(p.sinonimos || []), l.nombre_dicho.trim()] });
+        }
+      }
+      const c = num(l.cantidad), t = num(l.costo);
+      items.push({ producto_id: p.id, cantidad: c, precio_unitario: c ? t / c : 0, subtotal: t });
+    }
+    await guardarOperacion("compra", items, { nota: E.nota, origen: E.audioId ? "audio" : "manual" });
+    if (E.audioId) await DB.borrar("audios", E.audioId);
+    S.editor = null;
+    cerrarModal();
+    await recargar();
+    const sinPrecio = items.filter((i) => !num(prod(i.producto_id)?.precio_venta)).length;
+    toast("Compra guardada ✓");
+    if (sinPrecio) toast(`${sinPrecio} producto(s) nuevo(s) sin precio de venta. Ponlo en Productos.`, "info");
+    render();
+  }
+
+  // ================= PRODUCTOS =================
+  function vProductos() {
+    const f = normal(S.filtro);
+    const lista = S.productos.filter((p) =>
+      (!f || normal(p.nombre).includes(f)) &&
+      (!S.soloPocoStock || (p.activo !== false && stockDe(p.id) <= num(p.stock_minimo)))
+    );
+    return `
+      <div class="buscador fila-b">
+        <input type="search" placeholder="🔍 Buscar" value="${esc(S.filtro)}" data-in="filtro">
+        <button class="btn" data-a="nuevo-prod">➕ Nuevo</button>
+      </div>
+      <label class="check"><input type="checkbox" data-ch="poco-stock" ${S.soloPocoStock ? "checked" : ""}> Solo lo que se está acabando</label>
+      <div class="lista">
+        ${lista.map((p) => {
+          const st = stockDe(p.id);
+          const poco = st <= num(p.stock_minimo);
+          return `<button class="fila clic ${p.activo === false ? "inactivo" : ""}" data-a="editar-prod" data-id="${p.id}">
+            <span class="emoji-m">${esc(p.emoji || "📦")}</span>
+            <span class="crece"><b>${esc(p.nombre)}</b><br>
+              <small>${num(p.precio_venta) ? `${bs(p.precio_venta)} / ${esc(p.unidad)}` : `<span class="aviso">⚠️ sin precio</span>`}</small></span>
+            <span class="stock-m ${poco ? "bajo" : ""}">${cant(st)}<small> ${esc(p.unidad)}</small></span>
+          </button>`;
+        }).join("") || `<p class="vacio">No hay productos.</p>`}
+      </div>
+      ${!S.productos.length ? `<button class="btn sec ancho" data-a="ejemplos">Cargar productos de ejemplo</button>` : ""}`;
+  }
+
+  function modalProducto(p = null) {
+    const n = p || { id: "", nombre: "", emoji: "📦", unidad: "unidad", precio_venta: "", categoria: "", sinonimos: [], stock_minimo: 0, activo: true };
+    const cats = [...new Set(["Frutas", "Verduras", "Abarrotes", "Hogar", "Otros", ...S.productos.map((x) => x.categoria).filter(Boolean)])];
+    abrirModal(`
+      <h2>${p ? "Editar producto" : "Nuevo producto"}</h2>
+      <label>Nombre<input id="p-nombre" value="${esc(n.nombre)}"></label>
+      <label>Ícono</label>
+      <div class="emojis">${EMOJIS.map((e) => `<button class="em ${e === n.emoji ? "activo" : ""}" data-a="elegir-emoji" data-v="${e}">${e}</button>`).join("")}</div>
+      <input id="p-emoji" type="hidden" value="${esc(n.emoji || "📦")}">
+      <div class="dos">
+        <label>Se vende por<select id="p-unidad">${UNIDADES.map((u) => `<option ${u === n.unidad ? "selected" : ""}>${u}</option>`).join("")}</select></label>
+        <label>Precio de venta (${C.MONEDA})<input id="p-precio" inputmode="decimal" value="${n.precio_venta === "" ? "" : cant(n.precio_venta)}"></label>
+      </div>
+      <div class="dos">
+        <label>Categoría<input id="p-cat" list="cats" value="${esc(n.categoria || "")}"><datalist id="cats">${cats.map((c) => `<option value="${esc(c)}">`).join("")}</datalist></label>
+        <label>Avisar si quedan menos de<input id="p-min" inputmode="decimal" value="${cant(n.stock_minimo || 0)}"></label>
+      </div>
+      <label>Otros nombres (separados por coma)<input id="p-sin" value="${esc((n.sinonimos || []).join(", "))}" placeholder="papita, papa blanca"></label>
+      ${p ? `<label class="check"><input id="p-activo" type="checkbox" ${n.activo !== false ? "checked" : ""}> Se vende actualmente</label>
+      <div class="caja-stock">Stock actual: <b>${cant(stockDe(p.id))} ${esc(p.unidad)}</b>
+        <button class="btn sec" data-a="contar" data-id="${p.id}">Corregir stock</button></div>` : ""}
+      <div class="acciones">
+        <button class="btn sec" data-a="cerrar">Cancelar</button>
+        <button class="btn" data-a="guardar-prod" data-id="${p ? p.id : ""}">Guardar</button>
+      </div>`, "alto");
+  }
+
+  async function guardarProdDesdeModal(id) {
+    const nombre = $("#p-nombre").value.trim();
+    if (!nombre) return toast("Falta el nombre", "error");
+    const repetido = S.productos.find((x) => normal(x.nombre) === normal(nombre) && x.id !== id);
+    if (repetido) return toast("Ya existe un producto con ese nombre", "error");
+    const base = id ? prod(id) : { id: DB.nuevoId() };
+    await guardarProducto({
+      ...base, nombre,
+      emoji: $("#p-emoji").value || "📦",
+      unidad: $("#p-unidad").value,
+      precio_venta: redondear(num($("#p-precio").value), 2),
+      categoria: $("#p-cat").value.trim() || "Otros",
+      stock_minimo: num($("#p-min").value),
+      sinonimos: $("#p-sin").value.split(",").map((s) => s.trim()).filter(Boolean),
+      activo: id ? $("#p-activo").checked : true,
+    });
+    cerrarModal();
+    await recargar();
+    programarSync();
+    toast("Producto guardado ✓");
+    render();
+  }
+
+  function modalContar(p) {
+    abrirModal(`
+      <h2>Corregir stock</h2>
+      <p>${esc(p.emoji || "")} <b>${esc(p.nombre)}</b><br>La app calcula que hay <b>${cant(stockDe(p.id))} ${esc(p.unidad)}</b>.</p>
+      <label>¿Cuánto hay realmente? (${esc(p.unidad)})<input id="c-real" inputmode="decimal"></label>
+      <label>Motivo<input id="c-nota" placeholder="conteo, se malogró, regalo…"></label>
+      <div class="acciones">
+        <button class="btn sec" data-a="cerrar">Cancelar</button>
+        <button class="btn" data-a="contar-ok" data-id="${p.id}">Guardar</button>
+      </div>`);
+    setTimeout(() => $("#c-real")?.focus(), 50);
+  }
+
+  async function cargarEjemplos() {
+    const ej = [
+      ["🥔", "Papa", "kg", 5, "Verduras", ["papita"]], ["🧅", "Cebolla", "kg", 6, "Verduras", []],
+      ["🍅", "Tomate", "kg", 8, "Verduras", []], ["🥕", "Zanahoria", "kg", 5, "Verduras", []],
+      ["🥬", "Lechuga", "unidad", 3, "Verduras", []], ["🌶️", "Locoto", "unidad", 1, "Verduras", []],
+      ["🧄", "Ajo", "unidad", 1.5, "Verduras", ["cabeza de ajo"]],
+      ["🍌", "Plátano", "unidad", 0.5, "Frutas", ["banano"]], ["🍊", "Naranja", "unidad", 0.5, "Frutas", []],
+      ["🍎", "Manzana", "kg", 12, "Frutas", []], ["🍋", "Limón", "unidad", 0.3, "Frutas", []],
+      ["☕", "Café molido 250 g", "unidad", 20, "Abarrotes", ["café"]], ["🍚", "Arroz", "kg", 9, "Abarrotes", []],
+      ["🍬", "Azúcar", "kg", 7, "Abarrotes", []], ["🛢️", "Aceite 1 L", "unidad", 15, "Abarrotes", ["aceite"]],
+      ["🍝", "Fideo 400 g", "paquete", 5, "Abarrotes", ["fideo"]], ["🥚", "Huevo", "unidad", 1, "Abarrotes", []],
+      ["🧴", "Detergente 1 kg", "unidad", 18, "Hogar", ["detergente", "omo"]],
+      ["🧻", "Papel higiénico x4", "paquete", 10, "Hogar", ["papel"]], ["🧼", "Jabón de ropa", "unidad", 5, "Hogar", ["jabón"]],
+    ];
+    const t = ahora();
+    await DB.guardar({
+      productos: ej.map(([emoji, nombre, unidad, precio, categoria, sinonimos]) => ({
+        id: DB.nuevoId(), nombre, emoji, unidad, precio_venta: precio, categoria, sinonimos,
+        stock_minimo: 0, activo: true, updated_at: t, _pend: 1,
+      })),
+    });
+    await recargar();
+    programarSync();
+    toast("Productos de ejemplo cargados. Revisa los precios.", "info");
+    render();
+  }
+
+  // ================= CAJA =================
+  function rangoPeriodo() {
+    const ini = new Date(); ini.setHours(0, 0, 0, 0);
+    const fin = new Date(ini); fin.setDate(fin.getDate() + 1);
+    if (S.periodo === "ayer") { ini.setDate(ini.getDate() - 1); fin.setDate(fin.getDate() - 1); }
+    if (S.periodo === "semana") ini.setDate(ini.getDate() - 6);
+    if (S.periodo === "mes") ini.setDate(1);
+    return [ini.toISOString(), fin.toISOString()];
+  }
+
+  function vCaja() {
+    const [ini, fin] = rangoPeriodo();
+    const ops = S.operaciones.filter((o) => o.fecha >= ini && o.fecha < fin);
+    const validas = ops.filter((o) => !o.anulada);
+    const ventas = validas.filter((o) => o.tipo === "venta");
+    const compras = validas.filter((o) => o.tipo === "compra");
+    const tv = ventas.reduce((s, o) => s + num(o.total), 0);
+    const tc = compras.reduce((s, o) => s + num(o.total), 0);
+
+    const idsVenta = new Set(ventas.map((o) => o.id));
+    const porProducto = new Map();
+    for (const l of S.lineas) if (idsVenta.has(l.operacion_id)) {
+      const x = porProducto.get(l.producto_id) || { cantidad: 0, total: 0 };
+      x.cantidad += num(l.cantidad); x.total += num(l.subtotal);
+      porProducto.set(l.producto_id, x);
+    }
+    const top = [...porProducto.entries()].sort((a, b) => b[1].total - a[1].total).slice(0, 5);
+    const nombres = { hoy: "Hoy", ayer: "Ayer", semana: "7 días", mes: "Este mes" };
+
+    return `
+      <div class="chips">${Object.entries(nombres).map(([k, v]) => `<button class="chip ${S.periodo === k ? "activo" : ""}" data-a="periodo" data-v="${k}">${v}</button>`).join("")}</div>
+      <div class="resumen">
+        <div class="cuadro verde"><small>Ventas (${ventas.length})</small><b>${bs(tv)}</b></div>
+        <div class="cuadro rojo"><small>Compras (${compras.length})</small><b>${bs(tc)}</b></div>
+        <div class="cuadro ${tv - tc >= 0 ? "azul" : "rojo"} doble"><small>Entró − salió</small><b>${bs(tv - tc)}</b></div>
+      </div>
+      ${top.length ? `<h2>Lo más vendido</h2><div class="lista">${top.map(([id, x]) => {
+        const p = prod(id);
+        return `<div class="fila"><span>${esc(p?.emoji || "")} ${esc(p?.nombre || "?")}</span><span>${cant(x.cantidad)} ${esc(p?.unidad || "")} · <b>${bs(x.total)}</b></span></div>`;
+      }).join("")}</div>` : ""}
+      <h2>Movimientos</h2>
+      ${ops.length ? `<div class="lista">${ops.map(filaOperacion).join("")}</div>` : `<p class="vacio">No hay movimientos en este periodo.</p>`}`;
+  }
+
+  function filaOperacion(o) {
+    const lineas = S.lineas.filter((l) => l.operacion_id === o.id);
+    const resumen = lineas.map((l) => `${cant(l.cantidad)} ${prod(l.producto_id)?.nombre || "?"}`).join(", ");
+    const icono = { venta: "🟢", compra: "🔴", ajuste: "⚙️" }[o.tipo];
+    return `<div class="fila ${o.anulada ? "anulada" : ""}">
+      <div class="crece"><b>${icono} ${o.tipo[0].toUpperCase() + o.tipo.slice(1)}</b> · ${fechaCorta(o.fecha)} ${hora(o.fecha)}${o.anulada ? " · ANULADA" : ""}<br>
+        <small>${esc(resumen)}${o.nota ? ` · ${esc(o.nota)}` : ""}</small></div>
+      <div class="derecha">${o.tipo !== "ajuste" ? `<b>${bs(o.total)}</b>` : ""}
+        ${!o.anulada && o.tipo !== "ajuste" ? `<br><button class="link rojo" data-a="anular" data-id="${o.id}">Anular</button>` : ""}</div>
+    </div>`;
+  }
+
+  // ================= AJUSTES =================
+  function vAjustes() {
+    const configurado = Sync.configurado();
+    return `
+      <h2>Sincronización</h2>
+      <div class="panel">
+        <p>Estado: <b>${esc(S.estadoSync.texto)}</b><br>
+        Última vez: <b id="ultima-sync">…</b></p>
+        ${!configurado ? `<p class="aviso">Falta configurar Supabase en el archivo config.js.</p>` : ""}
+        ${S.sesion ? `
+          <p>Cuenta: <b>${esc(S.sesion.email || "")}</b></p>
+          <div class="acciones">
+            <button class="btn sec" data-a="salir">Cerrar sesión</button>
+            <button class="btn" data-a="sincronizar">🔄 Sincronizar ahora</button>
+          </div>` : `
+          <label>Correo<input id="l-email" type="email" autocomplete="username"></label>
+          <label>Contraseña<input id="l-clave" type="password" autocomplete="current-password"></label>
+          <button class="btn ancho" data-a="entrar" ${configurado ? "" : "disabled"}>Entrar</button>
+          <p class="sub">Se necesita internet solo esta vez. Después la app funciona sin conexión.</p>`}
+      </div>
+
+      <h2>Este dispositivo</h2>
+      <div class="panel">
+        <label>Nombre<input value="${esc(S.dispositivo)}" data-in="dispositivo" placeholder="iPad, celular de mamá…"></label>
+      </div>
+
+      <h2>Datos</h2>
+      <div class="panel">
+        <button class="btn sec ancho" data-a="exportar">💾 Descargar copia de seguridad</button>
+        ${!S.productos.length ? `<button class="btn sec ancho" data-a="ejemplos">Cargar productos de ejemplo</button>` : ""}
+      </div>
+
+      <h2>Instalar la app</h2>
+      <div class="panel ayuda">
+        <p><b>iPad / iPhone:</b> abrir en Safari → botón Compartir ⬆️ → “Agregar a pantalla de inicio”.</p>
+        <p><b>Android:</b> abrir en Chrome → menú ⋮ → “Instalar app” o “Agregar a pantalla principal”.</p>
+        <p>Úsala siempre desde el ícono de la pantalla de inicio: así los datos no se borran.</p>
+      </div>
+      <p class="sub centro">${esc(C.NOMBRE_TIENDA)} · versión ${window.VERSION_APP || ""}</p>`;
+  }
+
+  async function exportar() {
+    const datos = {
+      exportado: ahora(), dispositivo: S.dispositivo,
+      productos: S.productos.map(({ _pend, ...r }) => r),
+      operaciones: S.operaciones.map(({ _pend, ...r }) => r),
+      lineas: S.lineas.map(({ _pend, ...r }) => r),
+    };
+    const blob = new Blob([JSON.stringify(datos, null, 1)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `tienda-copia-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+  }
+
+  // ================= EVENTOS =================
+  const acciones = {
+    "cerrar": () => cerrarModal(),
+    "cerrar-fondo": () => { if (!S.editor) cerrarModal(); },
+    "ir": (el) => { S.vista = el.dataset.v; render(); },
+    "categoria": (el) => { S.categoria = el.dataset.v; render(); },
+
+    // Vender
+    "agregar": (el) => {
+      const p = prod(el.dataset.id);
+      if (!num(p.precio_venta)) { toast("Este producto no tiene precio. Ponlo en Productos.", "error"); return; }
+      if (esDivisible(p)) modalCantidad(p); else agregarAlCarrito(p, 1);
+    },
+    "mas": (el) => { const it = S.carrito[el.dataset.k]; agregarAlCarrito(prod(it.producto_id), esDivisible(prod(it.producto_id)) ? 0.5 : 1); },
+    "menos": (el) => {
+      const k = +el.dataset.k, it = S.carrito[k], p = prod(it.producto_id);
+      it.cantidad = redondear(it.cantidad - (esDivisible(p) ? 0.5 : 1), 3);
+      if (it.cantidad <= 0) S.carrito.splice(k, 1); else it.subtotal = redondear(it.cantidad * it.precio_unitario, 2);
+      render();
+    },
+    "editar-item": (el) => modalCantidad(prod(S.carrito[el.dataset.k].producto_id), +el.dataset.k),
+    "vaciar": () => { S.carrito = []; render(); },
+    "cant-rapida": (el) => { $("#m-cant").value = cant(el.dataset.v); entradas["m-cant"]($("#m-cant")); },
+    "monto-rapido": (el) => {
+      const p = prod(document.querySelector('[data-a="cant-ok"]').dataset.id);
+      $("#m-cant").value = cant(redondear(num(el.dataset.v) / num(p.precio_venta), 3));
+      entradas["m-cant"]($("#m-cant"));
+    },
+    "cant-ok": (el) => {
+      const p = prod(el.dataset.id), q = num($("#m-cant").value);
+      if (el.dataset.k !== undefined) {
+        const k = +el.dataset.k;
+        if (q <= 0) S.carrito.splice(k, 1);
+        else Object.assign(S.carrito[k], { cantidad: q, subtotal: redondear(q * S.carrito[k].precio_unitario, 2) });
+        cerrarModal(); render(); return;
+      }
+      if (q <= 0) return toast("Escribe una cantidad", "error");
+      cerrarModal(); agregarAlCarrito(p, q);
+    },
+    "cobrar": () => modalCobrar(),
+    "pago-rapido": (el) => { $("#m-pago").value = cant(el.dataset.v); mostrarCambio(); },
+    "confirmar-venta": async () => {
+      if (!S.carrito.length) return;
+      const pago = num($("#m-pago")?.value) || null;
+      await guardarOperacion("venta", S.carrito, { pago });
+      S.carrito = [];
+      cerrarModal();
+      toast("Venta guardada ✓");
+      render();
+    },
+
+    // Compras
+    "grabar": () => empezarGrabacion(),
+    "terminar-grab": () => terminarGrabacion(),
+    "cancelar-grab": () => { clearInterval(relojGrabacion); Grabadora.cancelar(); render(); },
+    "compra-manual": () => abrirEditor(null),
+    "revisar": (el) => abrirEditor(S.audios.find((a) => a.id === el.dataset.id)),
+    "manual-audio": (el) => {
+      const a = S.audios.find((x) => x.id === el.dataset.id);
+      abrirEditor({ ...a, borrador: null });
+    },
+    "ed-agregar": () => { S.editor.lineas.push(lineaVacia()); pintarEditor(); },
+    "ed-quitar": (el) => { S.editor.lineas.splice(+el.dataset.k, 1); if (!S.editor.lineas.length) S.editor.lineas.push(lineaVacia()); pintarEditor(); },
+    "ed-guardar": () => guardarCompra(),
+    "ed-descartar": async () => {
+      if (!confirm("¿Borrar este audio sin guardar la compra?")) return;
+      await DB.borrar("audios", S.editor.audioId);
+      S.editor = null; cerrarModal(); await recargar(); render();
+    },
+
+    // Productos
+    "nuevo-prod": () => modalProducto(null),
+    "editar-prod": (el) => modalProducto(prod(el.dataset.id)),
+    "elegir-emoji": (el) => {
+      document.querySelectorAll(".em").forEach((b) => b.classList.remove("activo"));
+      el.classList.add("activo");
+      $("#p-emoji").value = el.dataset.v;
+    },
+    "guardar-prod": (el) => guardarProdDesdeModal(el.dataset.id),
+    "contar": (el) => modalContar(prod(el.dataset.id)),
+    "contar-ok": async (el) => {
+      const p = prod(el.dataset.id);
+      const texto = $("#c-real").value;
+      if (texto.trim() === "") return toast("Escribe cuánto hay", "error");
+      const dif = redondear(num(texto) - stockDe(p.id), 3);
+      if (dif !== 0) await guardarOperacion("ajuste", [{ producto_id: p.id, cantidad: dif, precio_unitario: 0, subtotal: 0 }], { nota: $("#c-nota").value || "conteo" });
+      cerrarModal(); toast("Stock corregido ✓"); render();
+    },
+    "ejemplos": () => cargarEjemplos(),
+
+    // Caja
+    "periodo": (el) => { S.periodo = el.dataset.v; render(); },
+    "anular": async (el) => {
+      const o = S.operaciones.find((x) => x.id === el.dataset.id);
+      if (!confirm(`¿Anular esta ${o.tipo} de ${bs(o.total)}?`)) return;
+      await DB.guardar({ operaciones: [{ ...o, anulada: true, updated_at: ahora(), _pend: 1 }] });
+      await recargar(); programarSync(); toast("Anulada"); render();
+    },
+
+    // Ajustes
+    "entrar": async () => {
+      if (!navigator.onLine) return toast("Necesitas internet para entrar la primera vez", "error");
+      try {
+        const u = await Sync.iniciarSesion($("#l-email").value.trim(), $("#l-clave").value);
+        S.sesion = { email: u.email };
+        toast("Sesión iniciada ✓");
+        render();
+        sincronizar();
+      } catch (e) { toast(e.message, "error"); }
+    },
+    "salir": async () => {
+      const pend = await contarPendientes();
+      if (pend && !confirm(`Hay ${pend} datos sin subir. Si cierras sesión no se subirán hasta que vuelvas a entrar. ¿Seguir?`)) return;
+      await Sync.cerrarSesion(); S.sesion = null; render();
+    },
+    "sincronizar": () => sincronizar(false),
+    "exportar": () => exportar(),
+  };
+
+  const entradas = {
+    "filtro": (el) => {
+      S.filtro = el.value;
+      const pos = el.selectionStart;
+      render();
+      const nuevo = document.querySelector('[data-in="filtro"]');
+      nuevo.focus(); nuevo.setSelectionRange(pos, pos);
+    },
+    "m-cant": (el) => {
+      const p = prod(document.querySelector('[data-a="cant-ok"]').dataset.id);
+      const q = num(el.value);
+      $("#m-calc").textContent = q ? `= ${bs(q * num(p.precio_venta))}` : "";
+    },
+    "m-pago": () => mostrarCambio(),
+    "ed-nombre": (el) => { S.editor.lineas[el.dataset.k].nombre_nuevo = el.value; },
+    "ed-cant": (el) => { S.editor.lineas[el.dataset.k].cantidad = el.value; actualizarLineaEditor(+el.dataset.k); },
+    "ed-costo": (el) => { S.editor.lineas[el.dataset.k].costo = el.value; actualizarLineaEditor(+el.dataset.k); },
+    "ed-nota": (el) => { S.editor.nota = el.value; },
+    "dispositivo": (el) => { S.dispositivo = el.value.trim(); DB.escribirMeta("dispositivo", S.dispositivo); },
+  };
+
+  const cambios = {
+    "ed-prod": (el) => {
+      const l = S.editor.lineas[el.dataset.k];
+      l.producto_id = el.value;
+      if (el.value && el.value !== "nuevo") l.unidad = prod(el.value).unidad;
+      pintarEditor();
+    },
+    "ed-unidad": (el) => { S.editor.lineas[el.dataset.k].unidad = el.value; actualizarLineaEditor(+el.dataset.k); },
+    "poco-stock": (el) => { S.soloPocoStock = el.checked; render(); },
+  };
+
+  function actualizarLineaEditor(k) {
+    const d = $(`#ed-der-${k}`);
+    if (d) d.innerHTML = derivadoLinea(S.editor.lineas[k]);
+    $("#ed-total").textContent = bs(totalEditor());
+  }
+
+  document.addEventListener("click", (e) => {
+    const tab = e.target.closest(".tabs button");
+    if (tab) { S.vista = tab.dataset.vista; S.filtro = ""; render(); window.scrollTo(0, 0); return; }
+    if (e.target.closest("#sync")) { sincronizar(false); return; }
+    const el = e.target.closest("[data-a]");
+    if (el && acciones[el.dataset.a]) { e.preventDefault(); acciones[el.dataset.a](el, e); }
+  });
+  document.addEventListener("input", (e) => {
+    const el = e.target.closest("[data-in]");
+    if (el && entradas[el.dataset.in]) entradas[el.dataset.in](el);
+  });
+  document.addEventListener("change", (e) => {
+    const el = e.target.closest("[data-ch]");
+    if (el && cambios[el.dataset.ch]) cambios[el.dataset.ch](el);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.id === "m-cant") acciones["cant-ok"](document.querySelector('[data-a="cant-ok"]'));
+  });
+
+  // ================= INICIO =================
+  async function iniciar() {
+    $("#titulo").textContent = C.NOMBRE_TIENDA;
+    document.title = C.NOMBRE_TIENDA;
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    await DB.abrir();
+    S.dispositivo = await DB.leerMeta("dispositivo", /iPad|Macintosh/.test(navigator.userAgent) && "ontouchend" in document ? "iPad" : "Celular");
+    const sesion = await DB.leerMeta("sesion");
+    S.sesion = sesion ? { email: sesion.email } : null;
+    await recargar();
+    render();
+
+    const ult = async () => {
+      const u = await DB.leerMeta("ultima_sync");
+      const el = $("#ultima-sync");
+      if (el) el.textContent = u ? `${fechaCorta(u)} ${hora(u)}` : "nunca";
+    };
+    new MutationObserver(ult).observe($("#vista"), { childList: true });
+
+    window.addEventListener("online", () => { actualizarIndicador(); sincronizar(true); });
+    window.addEventListener("offline", actualizarIndicador);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) sincronizar(true); });
+    setInterval(() => sincronizar(true), (C.MINUTOS_SYNC || 2) * 60 * 1000);
+    sincronizar(true);
+  }
+
+  window.App = { S, recargar, render }; // para pruebas
+  iniciar();
+})();
