@@ -218,3 +218,6 @@ h2 { color: var(--marino); }
 .precio-venta { font-weight: 600; }
 .tabla-margenes { display: grid; grid-template-columns: 1fr 76px 76px; gap: 6px 8px; align-items: center; margin: 8px 0; }
 .tabla-margenes input { width: 100%; text-align: center; }
+.lista-anterior { display: grid; gap: 8px; margin: 10px 0; }
+.fila-anterior { display: flex; gap: 10px; align-items: flex-start; background: var(--oro-claro); border-radius: 10px; padding: 8px 10px; }
+.fila-anterior input { margin-top: 4px; width: 22px; height: 22px; flex: none; }

@@ -89,6 +89,7 @@
   function precioOferta(p) {
     const o = p && p.oferta, precio = num(p && p.precio_venta);
     if (!o) return precio;
+    if (o.tipo === "fijo") return redondear(num(o.valor), 2); // "precio anterior": precio fijo
     return redondear(Math.max(0, o.tipo === "pct" ? precio * (1 - num(o.valor) / 100) : precio - num(o.valor)), 2);
   }
   function ofertaRestante(p) {
@@ -104,7 +105,8 @@
     return Math.max(0, redondear(num(o.cantidad) - vendido, 3));
   }
   const ofertaActiva = (p) => ofertaRestante(p) > 0;
-  const textoDescuento = (o) => (o.tipo === "pct" ? `-${cant(o.valor)}%` : `-${bs(o.valor)}`);
+  const textoDescuento = (o) => (o.tipo === "pct" ? `-${cant(o.valor)}%` : o.tipo === "fijo" ? `a ${bs(o.valor)}` : `-${bs(o.valor)}`);
+  const esPrecioAnterior = (p) => !!(p && p.oferta && p.oferta.motivo === "precio anterior");
 
   function ultimoCosto(productoId) {
     const ops = new Map(S.operaciones.map((o) => [o.id, o]));
@@ -360,7 +362,7 @@
         <button class="btn sec op-precio" data-a="elegir-precio" data-id="${p.id}" data-o="0">
           <span>Precio normal</span><b>${bs(p.precio_venta)}<small>/${esc(p.unidad)}</small></b></button>
         <button class="btn op-precio oferta" data-a="elegir-precio" data-id="${p.id}" data-o="1" ${libres <= 0 ? "disabled" : ""}>
-          <span>🏷️ Con descuento (${esc(textoDescuento(p.oferta))})</span><b>${bs(precioOferta(p))}<small>/${esc(p.unidad)}</small></b>
+          <span>🏷️ ${p.oferta.motivo === "precio anterior" ? "Precio anterior" : `Con descuento (${esc(textoDescuento(p.oferta))})`}</span><b>${bs(precioOferta(p))}<small>/${esc(p.unidad)}</small></b>
           <small class="queda">${libres > 0 ? `Quedan ${cant(libres)}${esc(u)}` : "Ya está todo en el carrito"}</small></button>
       </div>
       <div class="acciones"><button class="btn sec" data-a="cerrar">Cancelar</button></div>`);
@@ -598,7 +600,40 @@
 
   const totalEditor = () => S.editor.lineas.reduce((s, l) => s + num(l.costo), 0);
 
-  async function guardarCompra() {
+  // Productos cuyo precio sube en esta compra y que todavía tienen stock comprado antes.
+  function subidasConStock(validas) {
+    const vistos = new Set(), lista = [];
+    for (const l of validas) {
+      if (!l.producto_id || l.producto_id === "nuevo" || vistos.has(l.producto_id)) continue;
+      vistos.add(l.producto_id);
+      const p = prod(l.producto_id), nuevo = redondear(num(l.precio), 2), viejo = num(p.precio_venta);
+      const queda = stockDe(p.id);
+      const activa = ofertaActiva(p);
+      if (viejo > 0 && nuevo > viejo + 0.004 && queda > 0) lista.push({ p, viejo, nuevo, queda, conOferta: activa && !esPrecioAnterior(p), habiaAnterior: activa && esPrecioAnterior(p) });
+    }
+    return lista;
+  }
+
+  function modalPrecioAnterior(lista) {
+    abrirModal(`
+      <h2>💲 Subió el precio</h2>
+      <p class="sub">Todavía hay mercadería comprada antes. ¿La sigues vendiendo al precio anterior?</p>
+      <div class="lista-anterior">
+        ${lista.map((x) => { const u = x.p.unidad === "unidad" ? "" : ` ${x.p.unidad}`; return `
+        <label class="check fila-anterior">
+          <input type="checkbox" data-anterior="${x.p.id}" ${x.conOferta ? "disabled" : "checked"}>
+          <span>${esc(x.p.emoji || "")} <b>${esc(x.p.nombre)}</b>: quedan <b>${cant(x.queda)}${esc(u)}</b><br>
+            <small>${x.conOferta ? "Ya tiene un descuento activo; no se cambia." : `Seguir a ${bs(x.viejo)} (lo nuevo a ${bs(x.nuevo)})${x.habiaAnterior ? `. Incluye lo que estaba a ${bs(precioOferta(x.p))}.` : ""}`}</small></span>
+        </label>`; }).join("")}
+      </div>
+      <p class="sub">Si no marcas, todo se vende al precio nuevo.</p>
+      <div class="acciones">
+        <button class="btn sec" data-a="ed-volver">Volver</button>
+        <button class="btn grande" data-a="ed-guardar-final">✓ Guardar compra</button>
+      </div>`);
+  }
+
+  async function guardarCompra(decisiones = null) {
     const E = S.editor;
     const validas = E.lineas.filter((l) => l.producto_id || l.nombre_nuevo);
     if (!validas.length) return toast("Agrega al menos un producto", "error");
@@ -607,6 +642,9 @@
       if (l.producto_id === "nuevo" && !l.nombre_nuevo.trim()) return toast("Escribe el nombre del producto nuevo", "error");
       if (num(l.cantidad) <= 0) return toast("Revisa las cantidades", "error");
     }
+    const subidas = subidasConStock(validas);
+    if (subidas.length && !decisiones) return modalPrecioAnterior(subidas);
+    const mantener = new Map(subidas.filter((x) => !x.conOferta && decisiones && decisiones.has(x.p.id)).map((x) => [x.p.id, x]));
     const items = [], cambiosPrecio = [];
     for (const l of validas) {
       let p;
@@ -629,8 +667,16 @@
         }
         const nuevoPrecio = redondear(num(l.precio), 2);
         if (nuevoPrecio > 0 && Math.abs(nuevoPrecio - num(p.precio_venta)) >= 0.005) {
-          p = await guardarProducto({ ...p, precio_venta: nuevoPrecio });
-          cambiosPrecio.push(`${p.nombre} → ${bs(nuevoPrecio)}`);
+          const m = mantener.get(p.id);
+          // Lo que ya había se sigue vendiendo al precio anterior (como un descuento por esa cantidad).
+          let oferta = p.oferta;
+          if (m) oferta = { id: DB.nuevoId(), cantidad: redondear(m.queda, 3), tipo: "fijo", valor: redondear(m.viejo, 2), motivo: "precio anterior" };
+          // Si el precio baja hasta (o por debajo de) el "precio anterior", ya no tiene sentido: todo al precio nuevo.
+          else if (esPrecioAnterior(p) && nuevoPrecio <= num(p.oferta.valor) + 0.004) oferta = null;
+          // Subió y eligieron NO mantener el precio anterior: todo al precio nuevo.
+          else if (esPrecioAnterior(p) && subidas.some((x) => x.p.id === p.id)) oferta = null;
+          p = await guardarProducto({ ...p, precio_venta: nuevoPrecio, oferta });
+          cambiosPrecio.push(`${p.nombre} → ${bs(nuevoPrecio)}${m ? ` (${cant(m.queda)} ${p.unidad} siguen a ${bs(m.viejo)})` : ""}`);
         }
       }
       const c = num(l.cantidad), t = num(l.costo);
@@ -729,7 +775,8 @@
 
   function seccionDescuento(p) {
     const activa = p && ofertaActiva(p);
-    const o = activa ? p.oferta : { tipo: "bs", valor: "" };
+    const o = !activa ? { tipo: "bs", valor: "" }
+      : p.oferta.tipo === "fijo" ? { tipo: "bs", valor: redondear(num(p.precio_venta) - num(p.oferta.valor), 2) } : p.oferta;
     const queda = activa ? ofertaRestante(p) : "";
     return `
       <div class="caja-oferta">
@@ -757,7 +804,10 @@
     if (tipo === "bs" && v >= precio) return { error: "El descuento no puede ser mayor que el precio" };
     const actual = base && ofertaActiva(base) ? base.oferta : null;
     // Si no cambió nada se mantiene la misma oferta (para no reiniciar lo ya vendido).
-    if (actual && actual.tipo === tipo && num(actual.valor) === v && Math.abs(ofertaRestante(base) - q) < 1e-9) return { oferta: actual };
+    const mismoValor = actual && (actual.tipo === "fijo"
+      ? tipo === "bs" && Math.abs(redondear(precio - num(actual.valor), 2) - v) < 0.005
+      : actual.tipo === tipo && num(actual.valor) === v);
+    if (mismoValor && Math.abs(ofertaRestante(base) - q) < 1e-9) return { oferta: actual };
     return { oferta: { id: DB.nuevoId(), cantidad: redondear(q, 3), tipo, valor: redondear(v, 2) } };
   }
 
@@ -1028,6 +1078,11 @@
     "ed-agregar": () => { S.editor.lineas.push(lineaVacia()); pintarEditor(); },
     "ed-quitar": (el) => { S.editor.lineas.splice(+el.dataset.k, 1); if (!S.editor.lineas.length) S.editor.lineas.push(lineaVacia()); pintarEditor(); },
     "ed-guardar": () => guardarCompra(),
+    "ed-volver": () => pintarEditor(),
+    "ed-guardar-final": () => {
+      const si = new Set([...document.querySelectorAll("[data-anterior]")].filter((c) => c.checked && !c.disabled).map((c) => c.dataset.anterior));
+      guardarCompra(si);
+    },
     "ed-usar-precio": (el) => {
       const k = +el.dataset.k, v = cant(el.dataset.v);
       S.editor.lineas[k].precio = v;
