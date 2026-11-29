@@ -160,10 +160,10 @@
         });
         const d = await r.json().catch(() => ({}));
         if (r.status === 429) {
-          await DB.guardar({ audios: [{ ...a, error: "Límite gratuito de la IA alcanzado. Se reintentará más tarde." }] });
+          await DB.guardar({ audios: [{ ...a, error: d.mensaje || "La IA está ocupada o se alcanzó el límite gratuito. Se reintentará solo más tarde." }] });
           break; // no insistir con los demás ahora
         }
-        if (!r.ok || !d.ok) throw new Error(d.error || `Error ${r.status}`);
+        if (!r.ok || !d.ok) throw new Error(d.mensaje || d.error || `Error ${r.status}`);
         await DB.guardar({ audios: [{ ...a, estado: "borrador", borrador: d.borrador, error: null }] });
         listos++;
       } catch (e) {
