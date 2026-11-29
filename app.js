@@ -220,6 +220,7 @@
                   <button class="mini" data-a="mas" data-k="${k}">+</button>
                 </span>
                 <span class="i-sub">${bs(it.subtotal)}</span>
+                <button class="quitar" data-a="quitar-item" data-k="${k}" aria-label="Quitar ${esc(p?.nombre || "")}">✕</button>
               </div>`;
             }).join("")}
           </div>
@@ -777,6 +778,7 @@
       if (it.cantidad <= 0) S.carrito.splice(k, 1); else it.subtotal = redondear(it.cantidad * it.precio_unitario, 2);
       render();
     },
+    "quitar-item": (el) => { S.carrito.splice(+el.dataset.k, 1); render(); },
     "editar-item": (el) => modalCantidad(prod(S.carrito[el.dataset.k].producto_id), +el.dataset.k),
     "vaciar": () => { S.carrito = []; render(); },
     "cant-rapida": (el) => { $("#m-cant").value = cant(el.dataset.v); entradas["m-cant"]($("#m-cant")); },

@@ -192,3 +192,6 @@ h2 { color: var(--marino); }
 .panel.centro { border: 2px dashed var(--oro); }
 .panel.revisar { background: var(--oro-claro); border: 2px solid var(--oro); margin-bottom: 12px; }
 .panel.revisar .fila { background: #fff; border-radius: 10px; margin-top: 6px; }
+.quitar { width: 32px; height: 32px; flex: none; border: 0; border-radius: 50%; background: #fdecec; color: var(--marca); font-size: 1rem; font-weight: 700; }
+.i-sub { min-width: 70px; }
+@media (max-width: 400px) { .item { gap: 5px; } .mini { width: 36px; height: 36px; } .i-cant { min-width: 56px; } .i-sub { min-width: 62px; font-size: .95rem; } }
