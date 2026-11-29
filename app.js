@@ -13,6 +13,16 @@
     stock: new Map(), vista: "vender", carrito: [], filtro: "", categoria: "Todas",
     periodo: "hoy", soloPocoStock: false, editor: null, sesion: null,
     estadoSync: { texto: "", tipo: "gris" }, dispositivo: "",
+    margenes: null,
+  };
+
+  // Margen (sobre el precio de venta) y merma por categoría, para sugerir precios. Se guarda en este dispositivo.
+  const MARGENES_INICIALES = {
+    Abarrotes: { margen: 15, merma: 0 },
+    Frutas: { margen: 35, merma: 10 },
+    Verduras: { margen: 35, merma: 10 },
+    Hogar: { margen: 25, merma: 0 },
+    Otros: { margen: 25, merma: 0 },
   };
 
   // ---------------- Utilidades ----------------
@@ -103,6 +113,30 @@
       if (!mejor || o.fecha > mejor.fecha) mejor = { fecha: o.fecha, costo: num(l.precio_unitario) };
     }
     return mejor ? mejor.costo : null;
+  }
+
+  function margenDe(categoria) {
+    const M = S.margenes || MARGENES_INICIALES;
+    return M[categoria] || M.Otros || MARGENES_INICIALES.Otros;
+  }
+  // precio = (costo ÷ (1 − merma)) ÷ (1 − margen), redondeado hacia arriba a 0,10 (o 0,50 si pasa de Bs 2).
+  function precioSugerido(costo, categoria) {
+    const { margen, merma } = margenDe(categoria || "Otros");
+    const base = num(costo) / (1 - Math.min(num(merma), 90) / 100) / (1 - Math.min(num(margen), 90) / 100);
+    if (!base) return 0;
+    const paso = base >= 2 ? 0.5 : 0.1;
+    return redondear(Math.ceil(redondear(base / paso, 6)) * paso, 2);
+  }
+  const margenReal = (precio, costo) => (num(precio) ? (num(precio) - num(costo)) / num(precio) : null);
+  // Ganancia por unidad; si la categoría tiene merma, se descuenta (el costo real sube).
+  function textoGanancia(precio, costo, categoria = null) {
+    if (num(precio) < num(costo)) return `<span class="aviso">⚠️ pierdes ${bs(num(costo) - num(precio))} por unidad</span>`;
+    const merma = categoria ? num(margenDe(categoria).merma) : 0;
+    const real = num(costo) / (1 - Math.min(merma, 90) / 100);
+    const m = margenReal(precio, real);
+    if (m === null) return "";
+    if (m < 0) return `<span class="aviso">⚠️ con la merma (${cant(merma)} %) casi no ganas</span>`;
+    return `ganas ~${bs(num(precio) - real)} (${Math.round(m * 100)} %)${merma ? " contando merma" : ""}`;
   }
 
   async function guardarOperacion(tipo, items, extra = {}) {
@@ -461,6 +495,7 @@
         nombre_dicho: it.nombre_dicho || "",
         unidad: p ? p.unidad : (UNIDADES.includes(it.unidad) ? it.unidad : "unidad"),
         cantidad: cant(it.cantidad), costo: it.costo_total ? cant(it.costo_total) : "",
+        precio: p && num(p.precio_venta) ? cant(p.precio_venta) : "", categoria: p ? p.categoria || "Otros" : "Otros",
         duda: it.duda || "",
       };
     }) : [];
@@ -469,7 +504,9 @@
     pintarEditor();
   }
 
-  const lineaVacia = () => ({ producto_id: "", nombre_nuevo: "", nombre_dicho: "", unidad: "unidad", cantidad: "", costo: "", duda: "" });
+  const lineaVacia = () => ({ producto_id: "", nombre_nuevo: "", nombre_dicho: "", unidad: "unidad", cantidad: "", costo: "", precio: "", categoria: "Otros", duda: "" });
+  const CATEGORIAS_BASE = ["Frutas", "Verduras", "Abarrotes", "Hogar", "Otros"];
+  const listaCategorias = () => [...new Set([...CATEGORIAS_BASE, ...S.productos.map((x) => x.categoria).filter(Boolean)])];
 
   function pintarEditor() {
     const E = S.editor;
@@ -492,12 +529,16 @@
               <div class="dos">
                 <input placeholder="Nombre del producto" value="${esc(l.nombre_nuevo)}" data-in="ed-nombre" data-k="${k}">
                 <select data-ch="ed-unidad" data-k="${k}">${UNIDADES.map((u) => `<option ${u === l.unidad ? "selected" : ""}>${u}</option>`).join("")}</select>
-              </div>` : ""}
+              </div>
+              <label>Categoría<select data-ch="ed-cat" data-k="${k}">${listaCategorias().map((c) => `<option ${c === l.categoria ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>` : ""}
             <div class="dos">
               <label>Cantidad<input inputmode="decimal" value="${esc(l.cantidad)}" data-in="ed-cant" data-k="${k}"></label>
               <label>Pagó en total (${C.MONEDA})<input inputmode="decimal" value="${esc(l.costo)}" data-in="ed-costo" data-k="${k}"></label>
             </div>
             <div class="derivado" id="ed-der-${k}">${derivadoLinea(l)}</div>
+            <label class="precio-venta">Precio de venta (${C.MONEDA} por <span id="ed-u-${k}">${esc(unidadLinea(l))}</span>)
+              <input inputmode="decimal" value="${esc(l.precio)}" id="ed-precio-${k}" data-in="ed-precio" data-k="${k}" placeholder="0"></label>
+            <div class="sugerencia" id="ed-sug-${k}">${sugerenciaLinea(l, k)}</div>
             ${l.duda ? `<div class="duda">❓ ${esc(l.duda)}</div>` : ""}
             <button class="link rojo" data-a="ed-quitar" data-k="${k}">Quitar</button>
           </div>`).join("")}
@@ -509,6 +550,20 @@
         ${E.audioId ? `<button class="btn sec rojo-t" data-a="ed-descartar">Borrar audio</button>` : `<button class="btn sec" data-a="cerrar">Cancelar</button>`}
         <button class="btn grande" data-a="ed-guardar">✓ Guardar compra</button>
       </div>`, "alto");
+  }
+
+  const unidadLinea = (l) => (l.producto_id && l.producto_id !== "nuevo" ? prod(l.producto_id)?.unidad : l.unidad) || "unidad";
+  const categoriaLinea = (l) => (l.producto_id && l.producto_id !== "nuevo" ? prod(l.producto_id)?.categoria : l.categoria) || "Otros";
+  function sugerenciaLinea(l, k) {
+    const c = num(l.cantidad), t = num(l.costo);
+    if (!c || !t) return "";
+    const costo = t / c, cat = categoriaLinea(l), m = margenDe(cat);
+    const sug = precioSugerido(costo, cat);
+    const p = num(l.precio);
+    const ahora = p ? `Con ${bs(p)}: ${textoGanancia(p, costo, cat)}<br>` : "";
+    const igual = Math.abs(p - sug) < 0.005;
+    return `${ahora}💡 Sugerido <b>${bs(sug)}</b> <small>(${esc(cat)}: ${cant(m.margen)} % margen${num(m.merma) ? `, ${cant(m.merma)} % merma` : ""})</small>
+      ${igual ? "" : `<button class="btn sec mini-btn" data-a="ed-usar-precio" data-k="${k}" data-v="${sug}">Usar</button>`}`;
   }
 
   function derivadoLinea(l) {
@@ -523,8 +578,7 @@
         const dif = (unit - antes) / antes;
         if (Math.abs(dif) > 0.4) txt += ` <span class="aviso">⚠️ la última vez costó ${bs(antes)} (${dif > 0 ? "+" : ""}${Math.round(dif * 100)} %). ¿Está bien?</span>`;
       }
-      const p = prod(l.producto_id);
-      if (p && num(p.precio_venta) && unit >= num(p.precio_venta)) txt += ` <span class="aviso">⚠️ cuesta más que el precio de venta (${bs(p.precio_venta)})</span>`;
+
     }
     return txt;
   }
@@ -540,7 +594,7 @@
       if (l.producto_id === "nuevo" && !l.nombre_nuevo.trim()) return toast("Escribe el nombre del producto nuevo", "error");
       if (num(l.cantidad) <= 0) return toast("Revisa las cantidades", "error");
     }
-    const items = [];
+    const items = [], cambiosPrecio = [];
     for (const l of validas) {
       let p;
       if (l.producto_id === "nuevo") {
@@ -549,7 +603,7 @@
         if (!p) {
           p = await guardarProducto({
             id: DB.nuevoId(), nombre: l.nombre_nuevo.trim(), emoji: "📦", unidad: l.unidad,
-            precio_venta: 0, categoria: "Otros", sinonimos: [], stock_minimo: 0, activo: true,
+            precio_venta: redondear(num(l.precio), 2), categoria: l.categoria || "Otros", sinonimos: [], stock_minimo: 0, activo: true,
           });
           S.productos.push(p);
         }
@@ -559,6 +613,11 @@
         const dicho = normal(l.nombre_dicho);
         if (dicho && dicho !== normal(p.nombre) && !(p.sinonimos || []).some((s) => normal(s) === dicho)) {
           p = await guardarProducto({ ...p, sinonimos: [...(p.sinonimos || []), l.nombre_dicho.trim()] });
+        }
+        const nuevoPrecio = redondear(num(l.precio), 2);
+        if (nuevoPrecio > 0 && Math.abs(nuevoPrecio - num(p.precio_venta)) >= 0.005) {
+          p = await guardarProducto({ ...p, precio_venta: nuevoPrecio });
+          cambiosPrecio.push(`${p.nombre} → ${bs(nuevoPrecio)}`);
         }
       }
       const c = num(l.cantidad), t = num(l.costo);
@@ -571,6 +630,7 @@
     await recargar();
     const sinPrecio = items.filter((i) => !num(prod(i.producto_id)?.precio_venta)).length;
     toast("Compra guardada ✓");
+    if (cambiosPrecio.length) toast(`Precio actualizado: ${cambiosPrecio.join(", ")}`, "info");
     if (sinPrecio) toast(`${sinPrecio} producto(s) nuevo(s) sin precio de venta. Ponlo en Productos.`, "info");
     render();
   }
@@ -632,6 +692,7 @@
         <label>Categoría<input id="p-cat" list="cats" value="${esc(n.categoria || "")}"><datalist id="cats">${cats.map((c) => `<option value="${esc(c)}">`).join("")}</datalist></label>
         <label>Avisar si quedan menos de<input id="p-min" inputmode="decimal" value="${cant(n.stock_minimo || 0)}"></label>
       </div>
+      ${p ? infoCosto(p) : ""}
       ${seccionDescuento(p)}
       <label>Otros nombres (separados por coma)<input id="p-sin" value="${esc((n.sinonimos || []).join(", "))}" placeholder="papita, papa blanca"></label>
       ${p ? `<label class="check"><input id="p-activo" type="checkbox" ${n.activo !== false ? "checked" : ""}> Se vende actualmente</label>
@@ -642,6 +703,15 @@
         <button class="btn" data-a="guardar-prod" data-id="${p ? p.id : ""}">Guardar</button>
       </div>`, "alto");
     vistaPreviaDescuento();
+  }
+
+  function infoCosto(p) {
+    const costo = ultimoCosto(p.id);
+    if (!costo) return "";
+    const sug = precioSugerido(costo, p.categoria || "Otros");
+    return `<div class="sugerencia caja-costo">Última compra: <b>${bs(costo)}</b> por ${esc(p.unidad)}.
+      ${num(p.precio_venta) ? `Con ${bs(p.precio_venta)} ${textoGanancia(p.precio_venta, costo, p.categoria || "Otros")}.` : ""}<br>
+      💡 Sugerido <b>${bs(sug)}</b> <button class="btn sec mini-btn" data-a="usar-precio-prod" data-v="${sug}">Usar</button></div>`;
   }
 
   function seccionDescuento(p) {
@@ -801,6 +871,8 @@
   }
 
   // ================= AJUSTES =================
+  const ejemploMargen = (c) => `costo ${bs(10)} → ${bs(precioSugerido(10, c))}`;
+
   function vAjustes() {
     const configurado = Sync.configurado();
     return `
@@ -819,6 +891,19 @@
           <label>Contraseña<input id="l-clave" type="password" autocomplete="current-password"></label>
           <button class="btn ancho" data-a="entrar" ${configurado ? "" : "disabled"}>Entrar</button>
           <p class="sub">Se necesita internet solo esta vez. Después la app funciona sin conexión.</p>`}
+      </div>
+
+      <h2>Precios sugeridos</h2>
+      <div class="panel">
+        <p class="sub">Al anotar una compra, la app sugiere el precio de venta: costo ÷ (1 − merma) ÷ (1 − margen), redondeado. El margen es lo que ganas sobre el precio de venta. Estos valores se guardan en este dispositivo.</p>
+        <div class="tabla-margenes">
+          <span></span><b>Margen %</b><b>Merma %</b>
+          ${listaCategorias().map((c) => { const m = margenDe(c); return `
+          <span>${esc(c)}<br><small class="sub" id="ej-${esc(c)}">${esc(ejemploMargen(c))}</small></span>
+          <input inputmode="decimal" value="${cant(m.margen)}" data-in="margen" data-cat="${esc(c)}" data-campo="margen">
+          <input inputmode="decimal" value="${cant(m.merma)}" data-in="margen" data-cat="${esc(c)}" data-campo="merma">`; }).join("")}
+        </div>
+        <button class="link" data-a="margenes-reset">Restablecer valores iniciales</button>
       </div>
 
       <h2>Este dispositivo</h2>
@@ -930,6 +1015,13 @@
     "ed-agregar": () => { S.editor.lineas.push(lineaVacia()); pintarEditor(); },
     "ed-quitar": (el) => { S.editor.lineas.splice(+el.dataset.k, 1); if (!S.editor.lineas.length) S.editor.lineas.push(lineaVacia()); pintarEditor(); },
     "ed-guardar": () => guardarCompra(),
+    "ed-usar-precio": (el) => {
+      const k = +el.dataset.k, v = cant(el.dataset.v);
+      S.editor.lineas[k].precio = v;
+      const i = $(`#ed-precio-${k}`); if (i) i.value = v;
+      actualizarLineaEditor(k);
+    },
+    "margenes-reset": () => { S.margenes = JSON.parse(JSON.stringify(MARGENES_INICIALES)); DB.escribirMeta("margenes", S.margenes); render(); toast("Márgenes restablecidos"); },
     "ed-descartar": async () => {
       if (!confirm("¿Borrar este audio sin guardar la compra?")) return;
       await DB.borrar("audios", S.editor.audioId);
@@ -945,6 +1037,7 @@
       $("#p-emoji").value = el.dataset.v;
     },
     "guardar-prod": (el) => guardarProdDesdeModal(el.dataset.id),
+    "usar-precio-prod": (el) => { $("#p-precio").value = cant(el.dataset.v); vistaPreviaDescuento(); },
     "quitar-oferta": () => { $("#o-cant").value = ""; $("#o-valor").value = ""; vistaPreviaDescuento(); },
     "contar": (el) => modalContar(prod(el.dataset.id)),
     "contar-ok": async (el) => {
@@ -1004,6 +1097,13 @@
     "ed-nombre": (el) => { S.editor.lineas[el.dataset.k].nombre_nuevo = el.value; },
     "ed-cant": (el) => { S.editor.lineas[el.dataset.k].cantidad = el.value; actualizarLineaEditor(+el.dataset.k); },
     "ed-costo": (el) => { S.editor.lineas[el.dataset.k].costo = el.value; actualizarLineaEditor(+el.dataset.k); },
+    "ed-precio": (el) => { S.editor.lineas[el.dataset.k].precio = el.value; actualizarLineaEditor(+el.dataset.k); },
+    "margen": (el) => {
+      const M = S.margenes, cat = el.dataset.cat;
+      M[cat] = { ...(M[cat] || margenDe(cat)), [el.dataset.campo]: Math.min(90, Math.max(0, num(el.value))) };
+      DB.escribirMeta("margenes", M);
+      const ej = $(`#ej-${CSS.escape(cat)}`); if (ej) ej.textContent = ejemploMargen(cat);
+    },
     "ed-nota": (el) => { S.editor.nota = el.value; },
     "dispositivo": (el) => { S.dispositivo = el.value.trim(); DB.escribirMeta("dispositivo", S.dispositivo); },
   };
@@ -1012,17 +1112,27 @@
     "ed-prod": (el) => {
       const l = S.editor.lineas[el.dataset.k];
       l.producto_id = el.value;
-      if (el.value && el.value !== "nuevo") l.unidad = prod(el.value).unidad;
+      if (el.value && el.value !== "nuevo") {
+        const p = prod(el.value);
+        l.unidad = p.unidad; l.categoria = p.categoria || "Otros";
+        l.precio = num(p.precio_venta) ? cant(p.precio_venta) : "";
+      }
       pintarEditor();
     },
     "ed-unidad": (el) => { S.editor.lineas[el.dataset.k].unidad = el.value; actualizarLineaEditor(+el.dataset.k); },
+    "ed-cat": (el) => { S.editor.lineas[el.dataset.k].categoria = el.value; actualizarLineaEditor(+el.dataset.k); },
     "poco-stock": (el) => { S.soloPocoStock = el.checked; render(); },
     "o-prev": () => { const u = $("#o-u"); if (u) u.textContent = $("#p-unidad").value; vistaPreviaDescuento(); },
   };
 
   function actualizarLineaEditor(k) {
+    const l = S.editor.lineas[k];
     const d = $(`#ed-der-${k}`);
-    if (d) d.innerHTML = derivadoLinea(S.editor.lineas[k]);
+    if (d) d.innerHTML = derivadoLinea(l);
+    const sg = $(`#ed-sug-${k}`);
+    if (sg) sg.innerHTML = sugerenciaLinea(l, k);
+    const u = $(`#ed-u-${k}`);
+    if (u) u.textContent = unidadLinea(l);
     $("#ed-total").textContent = bs(totalEditor());
   }
 
@@ -1051,6 +1161,7 @@
     document.title = C.NOMBRE_TIENDA;
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     await DB.abrir();
+    S.margenes = await DB.leerMeta("margenes", null) || JSON.parse(JSON.stringify(MARGENES_INICIALES));
     S.dispositivo = await DB.leerMeta("dispositivo", /iPad|Macintosh/.test(navigator.userAgent) && "ontouchend" in document ? "iPad" : "Celular");
     const sesion = await DB.leerMeta("sesion");
     S.sesion = sesion ? { email: sesion.email } : null;

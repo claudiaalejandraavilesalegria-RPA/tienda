@@ -210,3 +210,11 @@ h2 { color: var(--marino); }
 .op-precio.oferta { background: var(--oro); color: var(--marino); }
 .op-precio .queda { opacity: .8; }
 .op-precio[disabled] { opacity: .5; }
+/* Precios sugeridos */
+.sugerencia { font-size: .9rem; background: #f3f7ff; border-radius: 10px; padding: 6px 10px; line-height: 1.5; }
+.sugerencia:empty { display: none; }
+.caja-costo { margin: 8px 0; }
+.mini-btn { padding: 3px 12px; min-height: 0; font-size: .85rem; margin-left: 4px; }
+.precio-venta { font-weight: 600; }
+.tabla-margenes { display: grid; grid-template-columns: 1fr 76px 76px; gap: 6px 8px; align-items: center; margin: 8px 0; }
+.tabla-margenes input { width: 100%; text-align: center; }
