@@ -3,15 +3,30 @@
 //  IMPORTANTE: cada vez que cambies un archivo de la app, sube el número
 //  de VERSION (ej. "tienda-v2") para que los dispositivos se actualicen.
 // =====================================================================
-const VERSION = "tienda-v9";
+const VERSION = "tienda-v10";
 const ARCHIVOS = [
   "./", "./index.html", "./styles.css", "./config.js", "./db.js", "./audio.js",
   "./sync.js", "./app.js", "./manifest.json",
   "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png", "./logo.png", "./toro.webp",
 ];
 
+// Se descarga cada archivo con "?v=VERSION" para saltarse cualquier caché intermedia (GitHub Pages
+// puede seguir sirviendo la versión anterior unos minutos). Si index.html todavía no trae esta
+// VERSION, la instalación falla y el navegador lo reintenta más tarde: así nunca se guarda una
+// mezcla de archivos viejos con un número de versión nuevo.
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(ARCHIVOS)).then(() => self.skipWaiting()));
+  e.waitUntil((async () => {
+    const respuestas = await Promise.all(ARCHIVOS.map(async (f) => {
+      const r = await fetch(`${f}${f.includes("?") ? "&" : "?"}v=${VERSION}`, { cache: "reload" });
+      if (!r.ok) throw new Error(`No se pudo descargar ${f}`);
+      return [f, r];
+    }));
+    const indice = await respuestas.find(([f]) => f === "./index.html")[1].clone().text();
+    if (!indice.includes(VERSION)) throw new Error("GitHub todavía sirve la versión anterior");
+    const c = await caches.open(VERSION);
+    await Promise.all(respuestas.map(([f, r]) => c.put(f, r)));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener("activate", (e) => {
