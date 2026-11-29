@@ -195,3 +195,18 @@ h2 { color: var(--marino); }
 .quitar { width: 32px; height: 32px; flex: none; border: 0; border-radius: 50%; background: #fdecec; color: var(--marca); font-size: 1rem; font-weight: 700; }
 .i-sub { min-width: 70px; }
 @media (max-width: 400px) { .item { gap: 5px; } .mini { width: 36px; height: 36px; } .i-cant { min-width: 56px; } .i-sub { min-width: 62px; font-size: .95rem; } }
+/* Descuentos */
+.tarjeta { position: relative; }
+.tarjeta .cinta { position: absolute; top: 6px; right: 6px; background: var(--oro); color: var(--marino); font-size: .75rem; font-weight: 800; padding: 2px 7px; border-radius: 999px; }
+.tarjeta.con-oferta { border-color: var(--oro); box-shadow: 0 0 0 2px var(--oro-claro); }
+.tag-of { display: inline-block; background: var(--oro-claro); color: var(--marino); font-weight: 700; border-radius: 6px; padding: 0 5px; margin-left: 4px; font-size: .75rem; }
+.caja-oferta { background: var(--oro-claro); border: 1.5px dashed var(--oro); border-radius: 12px; padding: 10px 12px; margin: 10px 0; }
+.caja-oferta .fila-b { display: flex; gap: 6px; }
+.caja-oferta .fila-b input { flex: 1; min-width: 0; }
+.caja-oferta .fila-b select { width: 64px; }
+.opciones-precio { display: grid; gap: 10px; margin: 12px 0; }
+.op-precio { display: flex; flex-direction: column; align-items: flex-start; text-align: left; padding: 12px 14px; gap: 2px; height: auto; }
+.op-precio b { font-size: 1.3rem; }
+.op-precio.oferta { background: var(--oro); color: var(--marino); }
+.op-precio .queda { opacity: .8; }
+.op-precio[disabled] { opacity: .5; }

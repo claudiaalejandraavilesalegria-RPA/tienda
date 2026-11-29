@@ -70,6 +70,29 @@
 
   const stockDe = (id) => redondear(S.stock.get(id) || 0, 3);
 
+  // ---- Descuentos ----
+  // p.oferta = { id, cantidad, tipo: "bs" | "pct", valor }. Lo que queda con descuento se calcula
+  // restando las ventas (no anuladas) cuyas líneas llevan ese oferta_id, así funciona entre dispositivos.
+  function precioOferta(p) {
+    const o = p && p.oferta, precio = num(p && p.precio_venta);
+    if (!o) return precio;
+    return redondear(Math.max(0, o.tipo === "pct" ? precio * (1 - num(o.valor) / 100) : precio - num(o.valor)), 2);
+  }
+  function ofertaRestante(p) {
+    const o = p && p.oferta;
+    if (!o || !o.id) return 0;
+    const ops = new Map(S.operaciones.map((x) => [x.id, x]));
+    let vendido = 0;
+    for (const l of S.lineas) {
+      if (l.oferta_id !== o.id) continue;
+      const op = ops.get(l.operacion_id);
+      if (op && op.tipo === "venta" && !op.anulada) vendido += num(l.cantidad);
+    }
+    return Math.max(0, redondear(num(o.cantidad) - vendido, 3));
+  }
+  const ofertaActiva = (p) => ofertaRestante(p) > 0;
+  const textoDescuento = (o) => (o.tipo === "pct" ? `-${cant(o.valor)}%` : `-${bs(o.valor)}`);
+
   function ultimoCosto(productoId) {
     const ops = new Map(S.operaciones.map((o) => [o.id, o]));
     let mejor = null;
@@ -88,7 +111,7 @@
     const lineas = items.map((it) => ({
       id: DB.nuevoId(), operacion_id: id, producto_id: it.producto_id,
       cantidad: redondear(it.cantidad, 3), precio_unitario: redondear(it.precio_unitario, 4),
-      subtotal: redondear(it.subtotal, 2), updated_at: t, _pend: 1,
+      subtotal: redondear(it.subtotal, 2), oferta_id: it.oferta_id || null, updated_at: t, _pend: 1,
     }));
     const total = redondear(lineas.reduce((s, l) => s + l.subtotal, 0), 2);
     const op = {
@@ -198,7 +221,9 @@
         ${lista.map((p) => {
           const st = stockDe(p.id);
           const poco = st <= num(p.stock_minimo);
-          return `<button class="tarjeta" data-a="agregar" data-id="${p.id}">
+          const of = ofertaActiva(p);
+          return `<button class="tarjeta ${of ? "con-oferta" : ""}" data-a="agregar" data-id="${p.id}">
+            ${of ? `<span class="cinta">🏷️ ${bs(precioOferta(p))}</span>` : ""}
             <span class="emoji">${esc(p.emoji || "📦")}</span>
             <span class="nombre">${esc(p.nombre)}</span>
             <span class="precio">${num(p.precio_venta) ? `${bs(p.precio_venta)}<small>/${esc(p.unidad)}</small>` : `<span class="aviso">⚠️ sin precio</span>`}</span>
@@ -213,7 +238,7 @@
             ${S.carrito.map((it, k) => {
               const p = prod(it.producto_id);
               return `<div class="item">
-                <span class="i-nombre">${esc(p?.emoji || "")} ${esc(p?.nombre || "?")}</span>
+                <span class="i-nombre">${esc(p?.emoji || "")} ${esc(p?.nombre || "?")}${it.oferta_id ? `<small class="tag-of">🏷️ desc.</small>` : ""}</span>
                 <span class="i-controles">
                   <button class="mini" data-a="menos" data-k="${k}">−</button>
                   <button class="i-cant" data-a="editar-item" data-k="${k}">${cant(it.cantidad)} ${esc(p?.unidad === "unidad" ? "" : p?.unidad || "")}</button>
@@ -235,8 +260,7 @@
   // Permite vender igual (puede faltar registrar una compra), pero pide confirmación.
   let accionPendiente = null;
   function enCarrito(id) {
-    const it = S.carrito.find((i) => i.producto_id === id);
-    return it ? it.cantidad : 0;
+    return S.carrito.reduce((s, i) => (i.producto_id === id ? s + i.cantidad : s), 0);
   }
   function conStock(p, cantidadTotal, continuar) {
     const hay = stockDe(p.id);
@@ -253,24 +277,62 @@
       </div>`);
   }
 
-  function agregarAlCarrito(p, cantidad) {
-    const precio = num(p.precio_venta);
-    const existente = S.carrito.find((i) => i.producto_id === p.id);
+  function agregarAlCarrito(p, cantidad, conDescuento = false) {
+    const ofertaId = conDescuento && p.oferta ? p.oferta.id : null;
+    const precio = ofertaId ? precioOferta(p) : num(p.precio_venta);
+    const existente = S.carrito.find((i) => i.producto_id === p.id && (i.oferta_id || null) === ofertaId);
     if (existente) {
       existente.cantidad = redondear(existente.cantidad + cantidad, 3);
-      existente.subtotal = redondear(existente.cantidad * precio, 2);
+      existente.subtotal = redondear(existente.cantidad * existente.precio_unitario, 2);
     } else {
-      S.carrito.push({ producto_id: p.id, cantidad, precio_unitario: precio, subtotal: redondear(cantidad * precio, 2) });
+      S.carrito.push({ producto_id: p.id, oferta_id: ofertaId, cantidad, precio_unitario: precio, subtotal: redondear(cantidad * precio, 2) });
     }
     render();
   }
 
-  function modalCantidad(p, k = null) {
-    const actual = k !== null ? S.carrito[k].cantidad : 0;
-    const precio = num(p.precio_venta);
+  // Cuánto del descuento ya está en el carrito (sin contar la fila k, si se está editando).
+  function descuentoEnCarrito(p, sinFila = null) {
+    return S.carrito.reduce((s, i, k) => (k !== sinFila && i.producto_id === p.id && i.oferta_id && p.oferta && i.oferta_id === p.oferta.id ? s + i.cantidad : s), 0);
+  }
+  function cabeDescuento(p, cantidadTotal, yaEnCarrito = 0) {
+    const queda = ofertaRestante(p);
+    if (cantidadTotal <= queda + 1e-9) return true;
+    const u = p.unidad === "unidad" ? "" : ` ${p.unidad}`;
+    const libres = Math.max(0, redondear(queda - yaEnCarrito, 3));
+    toast(yaEnCarrito ? `Solo quedan ${cant(libres)}${u} más con descuento (${cant(yaEnCarrito)}${u} ya están en el carrito)` : `Solo quedan ${cant(queda)}${u} con descuento`, "error");
+    return false;
+  }
+
+  function modalElegirPrecio(p) {
+    const u = p.unidad === "unidad" ? "" : ` ${p.unidad}`;
+    const libres = redondear(ofertaRestante(p) - descuentoEnCarrito(p), 3);
     abrirModal(`
       <h2>${esc(p.emoji || "")} ${esc(p.nombre)}</h2>
-      <p class="sub">${bs(precio)} por ${esc(p.unidad)}</p>
+      <p class="sub">¿Con qué precio lo vendes?</p>
+      <div class="opciones-precio">
+        <button class="btn sec op-precio" data-a="elegir-precio" data-id="${p.id}" data-o="0">
+          <span>Precio normal</span><b>${bs(p.precio_venta)}<small>/${esc(p.unidad)}</small></b></button>
+        <button class="btn op-precio oferta" data-a="elegir-precio" data-id="${p.id}" data-o="1" ${libres <= 0 ? "disabled" : ""}>
+          <span>🏷️ Con descuento (${esc(textoDescuento(p.oferta))})</span><b>${bs(precioOferta(p))}<small>/${esc(p.unidad)}</small></b>
+          <small class="queda">${libres > 0 ? `Quedan ${cant(libres)}${esc(u)}` : "Ya está todo en el carrito"}</small></button>
+      </div>
+      <div class="acciones"><button class="btn sec" data-a="cerrar">Cancelar</button></div>`);
+  }
+
+  function venderProducto(p, conDescuento) {
+    if (esDivisible(p)) return modalCantidad(p, null, conDescuento);
+    if (conDescuento && !cabeDescuento(p, descuentoEnCarrito(p) + 1, descuentoEnCarrito(p))) return;
+    conStock(p, enCarrito(p.id) + 1, () => agregarAlCarrito(p, 1, conDescuento));
+  }
+
+  function modalCantidad(p, k = null, conDescuento = false) {
+    const fila = k !== null ? S.carrito[k] : null;
+    const actual = fila ? fila.cantidad : 0;
+    const desc = fila ? !!fila.oferta_id : conDescuento;
+    const precio = fila ? fila.precio_unitario : desc ? precioOferta(p) : num(p.precio_venta);
+    abrirModal(`
+      <h2>${esc(p.emoji || "")} ${esc(p.nombre)}</h2>
+      <p class="sub">${desc ? "🏷️ Con descuento: " : ""}${bs(precio)} por ${esc(p.unidad)}${desc ? ` · quedan ${cant(redondear(ofertaRestante(p) - descuentoEnCarrito(p, k), 3))} ${esc(p.unidad)}` : ""}</p>
       ${esDivisible(p) ? `
       <h3>¿Cuánto?</h3>
       <div class="botones-rapidos">
@@ -286,7 +348,7 @@
       <p class="calculo" id="m-calc">${actual ? `= ${bs(actual * precio)}` : ""}</p>
       <div class="acciones">
         <button class="btn sec" data-a="cerrar">Cancelar</button>
-        <button class="btn" data-a="cant-ok" data-id="${p.id}" ${k !== null ? `data-k="${k}"` : ""}>Listo</button>
+        <button class="btn" data-a="cant-ok" data-id="${p.id}" data-precio="${precio}" data-o="${desc ? 1 : 0}" ${k !== null ? `data-k="${k}"` : ""}>Listo</button>
       </div>`);
     setTimeout(() => $("#m-cant")?.focus(), 50);
   }
@@ -544,7 +606,8 @@
           return `<button class="fila clic ${p.activo === false ? "inactivo" : ""}" data-a="editar-prod" data-id="${p.id}">
             <span class="emoji-m">${esc(p.emoji || "📦")}</span>
             <span class="crece"><b>${esc(p.nombre)}</b><br>
-              <small>${num(p.precio_venta) ? `${bs(p.precio_venta)} / ${esc(p.unidad)}` : `<span class="aviso">⚠️ sin precio</span>`}</small></span>
+              <small>${num(p.precio_venta) ? `${bs(p.precio_venta)} / ${esc(p.unidad)}` : `<span class="aviso">⚠️ sin precio</span>`}</small>
+              ${ofertaActiva(p) ? `<br><small class="tag-of">🏷️ ${cant(ofertaRestante(p))} ${esc(p.unidad)} a ${bs(precioOferta(p))}</small>` : ""}</span>
             <span class="stock-m ${poco ? "bajo" : ""}">${cant(st)}<small> ${esc(p.unidad)}</small></span>
           </button>`;
         }).join("") || `<p class="vacio">No hay productos.</p>`}
@@ -562,13 +625,14 @@
       <div class="emojis">${EMOJIS.map((e) => `<button class="em ${e === n.emoji ? "activo" : ""}" data-a="elegir-emoji" data-v="${e}">${e}</button>`).join("")}</div>
       <input id="p-emoji" type="hidden" value="${esc(n.emoji || "📦")}">
       <div class="dos">
-        <label>Se vende por<select id="p-unidad">${UNIDADES.map((u) => `<option ${u === n.unidad ? "selected" : ""}>${u}</option>`).join("")}</select></label>
-        <label>Precio de venta (${C.MONEDA})<input id="p-precio" inputmode="decimal" value="${n.precio_venta === "" ? "" : cant(n.precio_venta)}"></label>
+        <label>Se vende por<select id="p-unidad" data-ch="o-prev">${UNIDADES.map((u) => `<option ${u === n.unidad ? "selected" : ""}>${u}</option>`).join("")}</select></label>
+        <label>Precio de venta (${C.MONEDA})<input id="p-precio" inputmode="decimal" data-in="o-prev" value="${n.precio_venta === "" ? "" : cant(n.precio_venta)}"></label>
       </div>
       <div class="dos">
         <label>Categoría<input id="p-cat" list="cats" value="${esc(n.categoria || "")}"><datalist id="cats">${cats.map((c) => `<option value="${esc(c)}">`).join("")}</datalist></label>
         <label>Avisar si quedan menos de<input id="p-min" inputmode="decimal" value="${cant(n.stock_minimo || 0)}"></label>
       </div>
+      ${seccionDescuento(p)}
       <label>Otros nombres (separados por coma)<input id="p-sin" value="${esc((n.sinonimos || []).join(", "))}" placeholder="papita, papa blanca"></label>
       ${p ? `<label class="check"><input id="p-activo" type="checkbox" ${n.activo !== false ? "checked" : ""}> Se vende actualmente</label>
       <div class="caja-stock">Stock actual: <b>${cant(stockDe(p.id))} ${esc(p.unidad)}</b>
@@ -577,6 +641,41 @@
         <button class="btn sec" data-a="cerrar">Cancelar</button>
         <button class="btn" data-a="guardar-prod" data-id="${p ? p.id : ""}">Guardar</button>
       </div>`, "alto");
+    vistaPreviaDescuento();
+  }
+
+  function seccionDescuento(p) {
+    const activa = p && ofertaActiva(p);
+    const o = activa ? p.oferta : { tipo: "bs", valor: "" };
+    const queda = activa ? ofertaRestante(p) : "";
+    return `
+      <div class="caja-oferta">
+        <b>🏷️ Descuento</b> <small class="sub">(ej. mercadería más vieja)</small>
+        <div class="dos">
+          <label>Cantidad con descuento (<span id="o-u">${esc(p ? p.unidad : "unidad")}</span>)<input id="o-cant" inputmode="decimal" value="${activa ? cant(queda) : ""}" placeholder="0" data-in="o-prev"></label>
+          <label>Descuento<span class="fila-b"><input id="o-valor" inputmode="decimal" value="${activa ? cant(o.valor) : ""}" placeholder="0" data-in="o-prev">
+            <select id="o-tipo" data-ch="o-prev"><option value="bs" ${o.tipo === "bs" ? "selected" : ""}>${C.MONEDA}</option><option value="pct" ${o.tipo === "pct" ? "selected" : ""}>%</option></select></span></label>
+        </div>
+        <p class="sub" id="o-prev"></p>
+        ${activa ? `<button class="link rojo" data-a="quitar-oferta">Quitar descuento</button>` : ""}
+      </div>`;
+  }
+  function vistaPreviaDescuento() {
+    const el = $("#o-prev"); if (!el) return;
+    const q = num($("#o-cant").value), v = num($("#o-valor").value), tipo = $("#o-tipo").value, precio = num($("#p-precio").value);
+    if (!q || !v) { el.textContent = "Sin descuento"; return; }
+    const nuevo = precioOferta({ precio_venta: precio, oferta: { tipo, valor: v } });
+    el.innerHTML = `${cant(q)} ${esc($("#p-unidad").value)} a <b>${bs(nuevo)}</b> en vez de ${bs(precio)}`;
+  }
+  function leerDescuento(base, precio) {
+    const q = num($("#o-cant").value), v = num($("#o-valor").value), tipo = $("#o-tipo").value;
+    if (!q || !v) return { oferta: null };
+    if (tipo === "pct" && v >= 100) return { error: "El descuento en % debe ser menor a 100" };
+    if (tipo === "bs" && v >= precio) return { error: "El descuento no puede ser mayor que el precio" };
+    const actual = base && ofertaActiva(base) ? base.oferta : null;
+    // Si no cambió nada se mantiene la misma oferta (para no reiniciar lo ya vendido).
+    if (actual && actual.tipo === tipo && num(actual.valor) === v && Math.abs(ofertaRestante(base) - q) < 1e-9) return { oferta: actual };
+    return { oferta: { id: DB.nuevoId(), cantidad: redondear(q, 3), tipo, valor: redondear(v, 2) } };
   }
 
   async function guardarProdDesdeModal(id) {
@@ -585,8 +684,11 @@
     const repetido = S.productos.find((x) => normal(x.nombre) === normal(nombre) && x.id !== id);
     if (repetido) return toast("Ya existe un producto con ese nombre", "error");
     const base = id ? prod(id) : { id: DB.nuevoId() };
+    const precio = redondear(num($("#p-precio").value), 2);
+    const d = leerDescuento(id ? base : null, precio);
+    if (d.error) return toast(d.error, "error");
     await guardarProducto({
-      ...base, nombre,
+      ...base, nombre, oferta: d.oferta,
       emoji: $("#p-emoji").value || "📦",
       unidad: $("#p-unidad").value,
       precio_venta: redondear(num($("#p-precio").value), 2),
@@ -688,7 +790,7 @@
 
   function filaOperacion(o) {
     const lineas = S.lineas.filter((l) => l.operacion_id === o.id);
-    const resumen = lineas.map((l) => `${cant(l.cantidad)} ${prod(l.producto_id)?.nombre || "?"}`).join(", ");
+    const resumen = lineas.map((l) => `${cant(l.cantidad)} ${prod(l.producto_id)?.nombre || "?"}${l.oferta_id ? " 🏷️" : ""}`).join(", ");
     const icono = { venta: "🟢", compra: "🔴", ajuste: "⚙️" }[o.tipo];
     return `<div class="fila ${o.anulada ? "anulada" : ""}">
       <div class="crece"><b>${icono} ${o.tipo[0].toUpperCase() + o.tipo.slice(1)}</b> · ${fechaCorta(o.fecha)} ${hora(o.fecha)}${o.anulada ? " · ANULADA" : ""}<br>
@@ -764,12 +866,15 @@
     "agregar": (el) => {
       const p = prod(el.dataset.id);
       if (!num(p.precio_venta)) { toast("Este producto no tiene precio. Ponlo en Productos.", "error"); return; }
-      if (esDivisible(p)) modalCantidad(p);
-      else conStock(p, enCarrito(p.id) + 1, () => agregarAlCarrito(p, 1));
+      if (ofertaActiva(p)) return modalElegirPrecio(p);
+      venderProducto(p, false);
     },
+    "elegir-precio": (el) => { const p = prod(el.dataset.id); cerrarModal(); venderProducto(p, el.dataset.o === "1"); },
     "mas": (el) => {
       const it = S.carrito[el.dataset.k], p = prod(it.producto_id), paso = esDivisible(p) ? 0.5 : 1;
-      conStock(p, it.cantidad + paso, () => agregarAlCarrito(p, paso));
+      const desc = !!it.oferta_id;
+      if (desc && !cabeDescuento(p, descuentoEnCarrito(p) + paso, descuentoEnCarrito(p))) return;
+      conStock(p, enCarrito(p.id) + paso, () => agregarAlCarrito(p, paso, desc));
     },
     "vender-igual": () => { const f = accionPendiente; accionPendiente = null; cerrarModal(); if (f) f(); },
     "menos": (el) => {
@@ -783,20 +888,22 @@
     "vaciar": () => { S.carrito = []; render(); },
     "cant-rapida": (el) => { $("#m-cant").value = cant(el.dataset.v); entradas["m-cant"]($("#m-cant")); },
     "monto-rapido": (el) => {
-      const p = prod(document.querySelector('[data-a="cant-ok"]').dataset.id);
-      $("#m-cant").value = cant(redondear(num(el.dataset.v) / num(p.precio_venta), 3));
+      const b = document.querySelector('[data-a="cant-ok"]');
+      $("#m-cant").value = cant(redondear(num(el.dataset.v) / num(b.dataset.precio), 3));
       entradas["m-cant"]($("#m-cant"));
     },
     "cant-ok": (el) => {
-      const p = prod(el.dataset.id), q = num($("#m-cant").value);
+      const p = prod(el.dataset.id), q = num($("#m-cant").value), desc = el.dataset.o === "1";
       if (el.dataset.k !== undefined) {
         const k = +el.dataset.k;
         if (q <= 0) { S.carrito.splice(k, 1); cerrarModal(); render(); return; }
+        if (desc && !cabeDescuento(p, descuentoEnCarrito(p, k) + q, descuentoEnCarrito(p, k))) return;
         const aplicar = () => { Object.assign(S.carrito[k], { cantidad: q, subtotal: redondear(q * S.carrito[k].precio_unitario, 2) }); render(); };
-        cerrarModal(); conStock(p, q, aplicar); return;
+        cerrarModal(); conStock(p, enCarrito(p.id) - S.carrito[k].cantidad + q, aplicar); return;
       }
       if (q <= 0) return toast("Escribe una cantidad", "error");
-      cerrarModal(); conStock(p, enCarrito(p.id) + q, () => agregarAlCarrito(p, q));
+      if (desc && !cabeDescuento(p, descuentoEnCarrito(p) + q, descuentoEnCarrito(p))) return;
+      cerrarModal(); conStock(p, enCarrito(p.id) + q, () => agregarAlCarrito(p, q, desc));
     },
     "cobrar": () => modalCobrar(),
     "pago-rapido": (el) => { $("#m-pago").value = cant(el.dataset.v); mostrarCambio(); },
@@ -838,6 +945,7 @@
       $("#p-emoji").value = el.dataset.v;
     },
     "guardar-prod": (el) => guardarProdDesdeModal(el.dataset.id),
+    "quitar-oferta": () => { $("#o-cant").value = ""; $("#o-valor").value = ""; vistaPreviaDescuento(); },
     "contar": (el) => modalContar(prod(el.dataset.id)),
     "contar-ok": async (el) => {
       const p = prod(el.dataset.id);
@@ -887,11 +995,12 @@
       nuevo.focus(); nuevo.setSelectionRange(pos, pos);
     },
     "m-cant": (el) => {
-      const p = prod(document.querySelector('[data-a="cant-ok"]').dataset.id);
+      const b = document.querySelector('[data-a="cant-ok"]');
       const q = num(el.value);
-      $("#m-calc").textContent = q ? `= ${bs(q * num(p.precio_venta))}` : "";
+      $("#m-calc").textContent = q ? `= ${bs(q * num(b.dataset.precio))}` : "";
     },
     "m-pago": () => mostrarCambio(),
+    "o-prev": () => vistaPreviaDescuento(),
     "ed-nombre": (el) => { S.editor.lineas[el.dataset.k].nombre_nuevo = el.value; },
     "ed-cant": (el) => { S.editor.lineas[el.dataset.k].cantidad = el.value; actualizarLineaEditor(+el.dataset.k); },
     "ed-costo": (el) => { S.editor.lineas[el.dataset.k].costo = el.value; actualizarLineaEditor(+el.dataset.k); },
@@ -908,6 +1017,7 @@
     },
     "ed-unidad": (el) => { S.editor.lineas[el.dataset.k].unidad = el.value; actualizarLineaEditor(+el.dataset.k); },
     "poco-stock": (el) => { S.soloPocoStock = el.checked; render(); },
+    "o-prev": () => { const u = $("#o-u"); if (u) u.textContent = $("#p-unidad").value; vistaPreviaDescuento(); },
   };
 
   function actualizarLineaEditor(k) {

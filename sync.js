@@ -8,9 +8,9 @@
   const C = window.CONFIG;
   const TABLAS = ["productos", "operaciones", "lineas"]; // en este orden por las claves foráneas
   const CAMPOS = {
-    productos: ["id", "nombre", "emoji", "unidad", "precio_venta", "categoria", "sinonimos", "stock_minimo", "activo", "updated_at"],
+    productos: ["id", "nombre", "emoji", "unidad", "precio_venta", "categoria", "sinonimos", "stock_minimo", "activo", "oferta", "updated_at"],
     operaciones: ["id", "tipo", "fecha", "total", "pago", "nota", "origen", "dispositivo", "anulada", "updated_at"],
-    lineas: ["id", "operacion_id", "producto_id", "cantidad", "precio_unitario", "subtotal", "updated_at"],
+    lineas: ["id", "operacion_id", "producto_id", "cantidad", "precio_unitario", "subtotal", "oferta_id", "updated_at"],
   };
   let corriendo = false;
 
