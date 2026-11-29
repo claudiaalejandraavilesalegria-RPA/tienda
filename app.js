@@ -5,8 +5,8 @@
 (function () {
   const C = window.CONFIG;
   const DIVISIBLES = ["kg", "litro", "libra"];
-  const UNIDADES = ["unidad", "kg", "libra", "litro", "paquete", "docena", "bolsa", "caja"];
-  const EMOJIS = ["🍌", "🍊", "🍎", "🍋", "🍇", "🍉", "🍍", "🥭", "🍓", "🥑", "🥔", "🧅", "🍅", "🥕", "🥬", "🌶️", "🧄", "🌽", "🥒", "🫑", "🥚", "🍞", "🍚", "🍬", "🧂", "☕", "🍝", "🛢️", "🥛", "🧀", "🧴", "🧻", "🧼", "🧽", "🪥", "🕯️", "🥤", "🍫", "📦"];
+  const UNIDADES = ["unidad", "kg", "libra", "litro", "paquete", "docena", "bolsa", "caja", "bandeja"];
+  const EMOJIS = ["🍌", "🍊", "🍎", "🍋", "🍇", "🍉", "🍍", "🥭", "🍓", "🥑", "🥔", "🧅", "🍅", "🥕", "🥬", "🌶️", "🧄", "🌽", "🥒", "🫑", "🥚", "🍞", "🍚", "🍬", "🧂", "☕", "🍝", "🛢️", "🥛", "🧀", "🧴", "🧻", "🧼", "🧽", "🪥", "🕯️", "🥤", "🍫", "🥗", "📦"];
 
   const S = {
     productos: [], operaciones: [], lineas: [], audios: [],
@@ -27,6 +27,7 @@
   };
   const copia = (o) => JSON.parse(JSON.stringify(o));
   const esMat = (p) => !!(p && p.es_material);
+  const esPropio = (p) => !!(p && p.receta && p.receta.ingredientes);
 
   // Margen (sobre el precio de venta) y merma por categoría, para sugerir precios. Se guarda en este dispositivo.
   const MARGENES_INICIALES = {
@@ -35,6 +36,7 @@
     Verduras: { margen: 35, merma: 10 },
     Hogar: { margen: 25, merma: 0 },
     Otros: { margen: 25, merma: 0 },
+    Preparados: { margen: 40, merma: 0 },
   };
 
   // ---------------- Utilidades ----------------
@@ -128,7 +130,7 @@
     for (const l of S.lineas) {
       if (l.producto_id !== productoId) continue;
       const o = ops.get(l.operacion_id);
-      if (!o || o.tipo !== "compra" || o.anulada) continue;
+      if (!o || o.anulada || !(o.tipo === "compra" || (o.tipo === "produccion" && num(l.cantidad) > 0))) continue;
       if (!mejor || o.fecha > mejor.fecha) mejor = { fecha: o.fecha, costo: num(l.precio_unitario) };
     }
     return mejor ? mejor.costo : null;
@@ -136,7 +138,7 @@
 
   function margenDe(categoria) {
     const M = S.margenes || MARGENES_INICIALES;
-    return M[categoria] || M.Otros || MARGENES_INICIALES.Otros;
+    return M[categoria] || MARGENES_INICIALES[categoria] || M.Otros || MARGENES_INICIALES.Otros;
   }
   // precio = (costo ÷ (1 − merma)) ÷ (1 − margen), redondeado hacia arriba a 0,10 (o 0,50 si pasa de Bs 2).
   function precioSugerido(costo, categoria) {
@@ -190,6 +192,32 @@
   function guardarMargenesLuego() {
     clearTimeout(temporizadorAjuste);
     temporizadorAjuste = setTimeout(async () => { temporizadorAjuste = null; await guardarAjuste("margenes", S.margenes); programarSync(); }, 600);
+  }
+
+  // Editar un movimiento: las líneas quitadas quedan en 0 (así se sincroniza el cambio).
+  async function actualizarOperacion(op, items, extra = {}) {
+    const t = ahora();
+    const existentes = S.lineas.filter((l) => l.operacion_id === op.id);
+    const usados = new Set();
+    const lineas = items.map((it) => {
+      const id = it.lineaId || DB.nuevoId();
+      usados.add(id);
+      const prev = existentes.find((l) => l.id === id) || {};
+      return {
+        ...prev, id, operacion_id: op.id, producto_id: it.producto_id,
+        cantidad: redondear(num(it.cantidad), 3), precio_unitario: redondear(num(it.precio_unitario), 4),
+        subtotal: redondear(num(it.subtotal), 2), oferta_id: it.oferta_id !== undefined ? it.oferta_id : (prev.oferta_id || null),
+        updated_at: t, _pend: 1,
+      };
+    });
+    const quitadas = existentes.filter((l) => !usados.has(l.id) && num(l.cantidad) !== 0)
+      .map((l) => ({ ...l, cantidad: 0, subtotal: 0, updated_at: t, _pend: 1 }));
+    const total = extra.total !== undefined ? redondear(num(extra.total), 2) : redondear(lineas.reduce((x, l) => x + l.subtotal, 0), 2);
+    const nueva = { ...op, ...extra, total, updated_at: t, _pend: 1 };
+    await DB.guardar({ operaciones: [nueva], lineas: [...lineas, ...quitadas] });
+    await recargar();
+    programarSync();
+    return nueva;
   }
 
   async function guardarProducto(p) {
@@ -534,6 +562,20 @@
   }
 
   // ----- Editor de compra (desde audio o a mano) -----
+  function editarCompra(o) {
+    const lineas = S.lineas.filter((l) => l.operacion_id === o.id && num(l.cantidad) !== 0).map((l) => {
+      const p = prod(l.producto_id);
+      return {
+        lineaId: l.id, producto_id: l.producto_id, nombre_nuevo: "", nombre_dicho: "", unidad: p ? p.unidad : "unidad",
+        cantidad: cant(l.cantidad), costo: cant(l.subtotal), precio: p && num(p.precio_venta) ? cant(p.precio_venta) : "",
+        categoria: p ? p.categoria || "Otros" : "Otros", duda: "",
+      };
+    });
+    if (!lineas.length) lineas.push(lineaVacia());
+    S.editor = { editId: o.id, audioId: null, transcripcion: "", nota: o.nota || "", lineas, conBlob: false };
+    pintarEditor();
+  }
+
   function abrirEditor(audio = null) {
     const b = audio?.borrador;
     const lineas = b ? (b.items || []).map((it) => {
@@ -554,7 +596,7 @@
   }
 
   const lineaVacia = () => ({ producto_id: "", nombre_nuevo: "", nombre_dicho: "", unidad: "unidad", cantidad: "", costo: "", precio: "", categoria: "Otros", duda: "" });
-  const CATEGORIAS_BASE = ["Frutas", "Verduras", "Abarrotes", "Hogar", "Otros"];
+  const CATEGORIAS_BASE = ["Frutas", "Verduras", "Abarrotes", "Hogar", "Preparados", "Otros"];
   const listaCategorias = (conMateriales = false) => [...new Set([...CATEGORIAS_BASE, ...S.productos.filter((x) => !esMat(x)).map((x) => x.categoria).filter(Boolean)])]
     .concat(conMateriales ? ["Materiales"] : []);
 
@@ -567,7 +609,7 @@
       ${S.productos.map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})${esMat(p) ? " · material" : ""}</option>`).join("")}`;
 
     abrirModal(`
-      <h2>${E.audioId ? "Revisar compra" : "Anotar compra"}</h2>
+      <h2>${E.editId ? "✏️ Editar compra" : E.audioId ? "Revisar compra" : "Anotar compra"}</h2>
       ${audio?.blob ? `<audio controls src="${URL.createObjectURL(audio.blob)}"></audio>` : ""}
       ${E.transcripcion ? `<p class="transcripcion">“${esc(E.transcripcion)}”</p>` : ""}
       <div class="lineas-editor">
@@ -679,7 +721,7 @@
       if (l.producto_id === "nuevo" && !l.nombre_nuevo.trim()) return toast("Escribe el nombre del producto nuevo", "error");
       if (num(l.cantidad) <= 0) return toast("Revisa las cantidades", "error");
     }
-    const subidas = subidasConStock(validas);
+    const subidas = E.editId ? [] : subidasConStock(validas);
     if (subidas.length && !decisiones) return modalPrecioAnterior(subidas);
     const mantener = new Map(subidas.filter((x) => !x.conOferta && decisiones && decisiones.has(x.p.id)).map((x) => [x.p.id, x]));
     const items = [], cambiosPrecio = [];
@@ -718,9 +760,10 @@
         }
       }
       const c = num(l.cantidad), t = num(l.costo);
-      items.push({ producto_id: p.id, cantidad: c, precio_unitario: c ? t / c : 0, subtotal: t });
+      items.push({ lineaId: l.lineaId, producto_id: p.id, cantidad: c, precio_unitario: c ? t / c : 0, subtotal: t });
     }
-    await guardarOperacion("compra", items, { nota: E.nota, origen: E.audioId ? "audio" : "manual" });
+    if (E.editId) await actualizarOperacion(S.operaciones.find((o) => o.id === E.editId), items, { nota: E.nota || null });
+    else await guardarOperacion("compra", items, { nota: E.nota, origen: E.audioId ? "audio" : "manual" });
     // Materiales comprados: se quita el aviso "falta comprar".
     for (const id of new Set(items.map((i) => i.producto_id))) {
       const p = prod(id);
@@ -731,7 +774,7 @@
     cerrarModal();
     await recargar();
     const sinPrecio = items.filter((i) => !esMat(prod(i.producto_id)) && !num(prod(i.producto_id)?.precio_venta)).length;
-    toast("Compra guardada ✓");
+    toast(E.editId ? "Compra corregida ✓" : "Compra guardada ✓");
     if (cambiosPrecio.length) toast(`Precio actualizado: ${cambiosPrecio.join(", ")}`, "info");
     if (sinPrecio) toast(`${sinPrecio} producto(s) nuevo(s) sin precio de venta. Ponlo en Productos.`, "info");
     render();
@@ -783,6 +826,133 @@
       <div class="lista">${lista.map(filaMaterial).join("") || `<p class="vacio">Todavía no hay materiales.</p>`}</div>`;
   }
 
+  // ================= PRODUCTOS PROPIOS (preparados) =================
+  // Una "preparación" saca del stock los ingredientes y suma las bandejas que salieron.
+  function abrirPreparacion(p = null) {
+    const r = p && p.receta;
+    S.prep = {
+      productoId: p ? p.id : null, nombre: p ? p.nombre : "", unidad: p ? p.unidad : "bandeja",
+      ingredientes: r ? r.ingredientes.map((i) => ({ producto_id: i.producto_id, cantidad: cant(i.cantidad) })) : [{ producto_id: "", cantidad: "" }],
+      rinde: r ? cant(r.rinde) : "", precio: p && num(p.precio_venta) ? cant(p.precio_venta) : "",
+    };
+    pintarPrep();
+  }
+  function costoIngrediente(i) {
+    const p = prod(i.producto_id), q = num(i.cantidad);
+    if (!p || !q) return { costo: 0, falta: false, p, q };
+    const c = ultimoCosto(p.id);
+    return { costo: c ? c * q : 0, unit: c, sinCosto: !c, p, q };
+  }
+  function resumenPrep() {
+    const P = S.prep;
+    const ings = P.ingredientes.map(costoIngrediente).filter((x) => x.p && x.q);
+    const total = redondear(ings.reduce((s, x) => s + x.costo, 0), 2);
+    const rinde = num(P.rinde);
+    const unit = rinde ? total / rinde : 0;
+    return { ings, total, rinde, unit, sinCosto: ings.filter((x) => x.sinCosto) };
+  }
+  function textoResumenPrep() {
+    const P = S.prep, R = resumenPrep();
+    if (!R.ings.length) return "Agrega los ingredientes que usaste.";
+    const u = P.unidad;
+    let t = `Costo de ingredientes: <b>${bs(R.total)}</b>`;
+    if (R.sinCosto.length) t += `<br><span class="aviso">⚠️ Sin precio de compra: ${R.sinCosto.map((x) => esc(x.p.nombre)).join(", ")} (no se cuenta)</span>`;
+    if (!R.rinde) return `${t}<br>Escribe cuántas ${esc(u)}s salieron.`;
+    const sug = precioSugerido(R.unit, "Preparados"), m = margenDe("Preparados");
+    const p = num(P.precio);
+    return `${t} → <b>${bs(R.unit)}</b> por ${esc(u)}<br>
+      ${p ? `Con ${bs(p)}: ${textoGanancia(p, R.unit)}<br>` : ""}
+      💡 Sugerido <b>${bs(sug)}</b> <small>(Preparados: ${cant(m.margen)} % margen)</small>
+      ${Math.abs(p - sug) < 0.005 ? "" : `<button class="btn sec mini-btn" data-a="pr-usar" data-v="${sug}">Usar</button>`}`;
+  }
+  function infoIngrediente(i) {
+    const x = costoIngrediente(i);
+    if (!x.p) return "";
+    const u = x.p.unidad === "unidad" ? "" : ` ${x.p.unidad}`;
+    const hay = stockDe(x.p.id);
+    return `${esMat(x.p) ? "material" : `hay ${cant(hay)}${esc(u)}`}${x.unit ? ` · ${bs(x.unit)} c/u${x.q ? ` → <b>${bs(x.costo)}</b>` : ""}` : ` · <span class="aviso">sin precio de compra</span>`}
+      ${!esMat(x.p) && x.q > hay + 1e-9 ? ` <span class="aviso">⚠️ no alcanza</span>` : ""}`;
+  }
+  function pintarPrep() {
+    const P = S.prep;
+    const nuevo = !P.productoId;
+    const opciones = (sel) => `<option value="" ${!sel ? "selected" : ""}>— Elegir —</option>` +
+      S.productos.filter((p) => p.activo !== false && p.id !== P.productoId)
+        .map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})${esMat(p) ? " · material" : ""}</option>`).join("");
+    abrirModal(`
+      <h2>🥗 ${nuevo ? "Crear producto propio" : `Preparar ${esc(P.nombre)}`}</h2>
+      ${nuevo ? `<div class="dos">
+        <label>Nombre<input id="pr-nombre" value="${esc(P.nombre)}" placeholder="Bandeja de verduras" data-in="pr-nombre"></label>
+        <label>Se vende por<select data-ch="pr-unidad">${UNIDADES.map((u) => `<option ${u === P.unidad ? "selected" : ""}>${u}</option>`).join("")}</select></label>
+      </div>` : ""}
+      <h3>¿Qué usaste?</h3>
+      <div class="lineas-editor">
+        ${P.ingredientes.map((i, k) => `
+          <div class="linea-ed">
+            <select data-ch="pr-ing" data-k="${k}">${opciones(i.producto_id)}</select>
+            <div class="fila-b">
+              <input inputmode="decimal" placeholder="Cantidad" value="${esc(i.cantidad)}" data-in="pr-cant" data-k="${k}">
+              <span class="unidad-ing">${esc(prod(i.producto_id)?.unidad || "")}</span>
+              <button class="quitar" data-a="pr-quitar" data-k="${k}" aria-label="Quitar">✕</button>
+            </div>
+            <div class="derivado" id="pr-info-${k}">${infoIngrediente(i)}</div>
+          </div>`).join("")}
+      </div>
+      <button class="btn sec ancho" data-a="pr-agregar">➕ Otro ingrediente</button>
+      <div class="dos">
+        <label>¿Cuántas ${esc(P.unidad)}s salieron?<input inputmode="decimal" value="${esc(P.rinde)}" data-in="pr-rinde"></label>
+        <label>Precio de venta (${C.MONEDA})<input id="pr-precio" inputmode="decimal" value="${esc(P.precio)}" data-in="pr-precio"></label>
+      </div>
+      <div class="sugerencia" id="pr-res">${textoResumenPrep()}</div>
+      <p class="sub">Al guardar, los ingredientes se descuentan del stock y se suman las ${esc(P.unidad)}s.</p>
+      <div class="acciones">
+        <button class="btn sec" data-a="cerrar">Cancelar</button>
+        <button class="btn grande" data-a="pr-guardar">✓ Guardar</button>
+      </div>`, "alto");
+  }
+  function actualizarPrep(k = null) {
+    if (k !== null) { const el = $(`#pr-info-${k}`); if (el) el.innerHTML = infoIngrediente(S.prep.ingredientes[k]); }
+    const r = $("#pr-res"); if (r) r.innerHTML = textoResumenPrep();
+  }
+  async function guardarPrep() {
+    const P = S.prep;
+    const nombre = (P.nombre || "").trim();
+    if (!P.productoId) {
+      if (!nombre) return toast("Escribe el nombre del producto", "error");
+      if (S.productos.some((x) => normal(x.nombre) === normal(nombre))) return toast("Ya existe un producto con ese nombre", "error");
+    }
+    const ings = P.ingredientes.filter((i) => i.producto_id && num(i.cantidad) > 0);
+    if (!ings.length) return toast("Agrega al menos un ingrediente con cantidad", "error");
+    const R = resumenPrep();
+    if (!R.rinde) return toast(`Escribe cuántas ${P.unidad}s salieron`, "error");
+    const faltan = ings.filter((i) => !esMat(prod(i.producto_id)) && num(i.cantidad) > stockDe(i.producto_id) + 1e-9);
+    if (faltan.length && !confirm(`Según la app no alcanza: ${faltan.map((i) => prod(i.producto_id).nombre).join(", ")}.\n¿Guardar igual?`)) return;
+    const receta = { ingredientes: ings.map((i) => ({ producto_id: i.producto_id, cantidad: redondear(num(i.cantidad), 3) })), rinde: redondear(R.rinde, 3) };
+    const precio = redondear(num(P.precio), 2);
+    let p;
+    if (P.productoId) {
+      const base = prod(P.productoId);
+      p = await guardarProducto({ ...base, receta, precio_venta: precio > 0 ? precio : base.precio_venta });
+    } else {
+      p = await guardarProducto({
+        id: DB.nuevoId(), nombre, emoji: "🥗", unidad: P.unidad, precio_venta: precio, categoria: "Preparados",
+        sinonimos: [], stock_minimo: 0, activo: true, es_material: false, falta: false, receta,
+      });
+      S.productos.push(p);
+    }
+    const unit = R.unit;
+    const lineas = ings.map((i) => {
+      const c = ultimoCosto(i.producto_id) || 0;
+      return { producto_id: i.producto_id, cantidad: -num(i.cantidad), precio_unitario: c, subtotal: 0 };
+    });
+    lineas.push({ producto_id: p.id, cantidad: R.rinde, precio_unitario: unit, subtotal: R.total });
+    await guardarOperacion("produccion", lineas, { total: R.total, nota: `${cant(R.rinde)} ${p.unidad} de ${p.nombre}` });
+    S.prep = null; cerrarModal();
+    toast(`Listo: +${cant(R.rinde)} ${p.unidad} de ${p.nombre} ✓`);
+    if (!num(p.precio_venta)) toast("Falta el precio de venta. Ponlo en Productos.", "info");
+    render();
+  }
+
   function vProductos() {
     if (S.verMateriales) return vMateriales();
     const f = normal(S.filtro);
@@ -807,6 +977,7 @@
         <input type="search" placeholder="🔍 Buscar" value="${esc(S.filtro)}" data-in="filtro">
         <button class="btn" data-a="nuevo-prod">➕ Nuevo</button>
       </div>
+      <button class="btn sec ancho" data-a="nuevo-propio">🥗 Crear producto propio (bandejas, preparados…)</button>
       <label class="check"><input type="checkbox" data-ch="poco-stock" ${S.soloPocoStock ? "checked" : ""}> Solo lo que se está acabando</label>
       <div class="lista">
         ${lista.map((p) => {
@@ -816,6 +987,7 @@
             <span class="emoji-m">${esc(p.emoji || "📦")}</span>
             <span class="crece"><b>${esc(p.nombre)}</b><br>
               <small>${num(p.precio_venta) ? `${bs(p.precio_venta)} / ${esc(p.unidad)}` : `<span class="aviso">⚠️ sin precio</span>`}</small>
+              ${esPropio(p) ? `<small class="tag-propio">🥗 propio</small>` : ""}
               ${ofertaActiva(p) ? `<br><small class="tag-of">🏷️ ${cant(ofertaRestante(p))} ${esc(p.unidad)} a ${bs(precioOferta(p))}</small>` : ""}</span>
             <span class="stock-m ${poco ? "bajo" : ""}">${cant(st)}<small> ${esc(p.unidad)}</small></span>
           </button>`;
@@ -849,6 +1021,7 @@
         <label>Avisar si quedan menos de<input id="p-min" inputmode="decimal" value="${cant(n.stock_minimo || 0)}"></label>
       </div>
       <div class="solo-venta">
+      ${p && esPropio(p) ? `<button class="btn ancho" data-a="preparar" data-id="${p.id}">🥗 Preparar más</button>` : ""}
       ${p && !mat ? infoCosto(p) : ""}
       ${seccionDescuento(mat ? null : p)}
       </div>
@@ -1038,7 +1211,7 @@
 
     const idsVenta = new Set(ventas.map((o) => o.id));
     const porProducto = new Map();
-    for (const l of S.lineas) if (idsVenta.has(l.operacion_id)) {
+    for (const l of S.lineas) if (idsVenta.has(l.operacion_id) && num(l.cantidad) !== 0) {
       const x = porProducto.get(l.producto_id) || { cantidad: 0, total: 0 };
       x.cantidad += num(l.cantidad); x.total += num(l.subtotal);
       porProducto.set(l.producto_id, x);
@@ -1071,29 +1244,90 @@
       ${ops.length ? `<div class="lista">${ops.map(filaOperacion).join("")}</div>` : `<p class="vacio">No hay movimientos en este periodo.</p>`}`;
   }
 
-  function modalGasto() {
+  function modalGasto(op = null) {
     const fijos = ((S.gastos || GASTOS_INICIALES).fijos || []).filter((f) => f.nombre);
     const hoy = new Date(), antes = new Date(hoy.getFullYear(), hoy.getMonth() - 1, 15);
+    const sel = op ? (op.gasto_id || "otro") : (fijos[0] ? fijos[0].id : "otro");
+    const meses = [...new Set([mesLocal(hoy), mesLocal(antes), ...(op && op.gasto_mes ? [op.gasto_mes] : [])])];
     abrirModal(`
-      <h2>➕ Anotar gasto</h2>
+      <h2>${op ? "✏️ Editar gasto" : "➕ Anotar gasto"}</h2>
       <label>¿Qué gasto?<select id="g-fijo" data-ch="g-fijo">
-        ${fijos.map((f) => `<option value="${esc(f.id)}">${esc(f.nombre)}</option>`).join("")}
-        <option value="otro">Otro gasto (reparación, etc.)</option>
+        ${fijos.map((f) => `<option value="${esc(f.id)}" ${sel === f.id ? "selected" : ""}>${esc(f.nombre)}</option>`).join("")}
+        <option value="otro" ${sel === "otro" ? "selected" : ""}>Otro gasto (reparación, etc.)</option>
       </select></label>
       <div class="dos">
-        <label>Monto (${C.MONEDA})<input id="g-monto" inputmode="decimal" placeholder="0"></label>
-        <label id="g-mes-caja" ${fijos.length ? "" : "hidden"}>¿De qué mes?<select id="g-mes">
-          <option value="${mesLocal(hoy)}">${esc(nombreMes(mesLocal(hoy)))}</option>
-          <option value="${mesLocal(antes)}">${esc(nombreMes(mesLocal(antes)))}</option>
+        <label>Monto (${C.MONEDA})<input id="g-monto" inputmode="decimal" placeholder="0" value="${op ? cant(op.total) : ""}"></label>
+        <label id="g-mes-caja" ${sel === "otro" ? "hidden" : ""}>¿De qué mes?<select id="g-mes">
+          ${meses.map((m) => `<option value="${m}" ${op && op.gasto_mes === m ? "selected" : ""}>${esc(nombreMes(m))}</option>`).join("")}
         </select></label>
       </div>
-      <label>Nota<input id="g-nota" placeholder="opcional"></label>
+      <label>Nota<input id="g-nota" placeholder="opcional" value="${esc(op ? op.nota || "" : "")}"></label>
       <p class="sub">El pago real de un gasto fijo reemplaza al monto estimado de ese mes.</p>
       <div class="acciones">
         <button class="btn sec" data-a="cerrar">Cancelar</button>
-        <button class="btn" data-a="guardar-gasto">Guardar</button>
+        <button class="btn" data-a="guardar-gasto" ${op ? `data-id="${op.id}"` : ""}>Guardar</button>
       </div>`);
     setTimeout(() => $("#g-monto")?.focus(), 50);
+  }
+
+  function editarOperacion(o) {
+    if (o.tipo === "compra") return editarCompra(o);
+    if (o.tipo === "gasto") return modalGasto(o);
+    S.edOp = {
+      opId: o.id, tipo: o.tipo, nota: o.nota || "",
+      lineas: S.lineas.filter((l) => l.operacion_id === o.id && num(l.cantidad) !== 0).map((l) => ({
+        lineaId: l.id, producto_id: l.producto_id, cantidad: cant(l.cantidad), precio: cant(l.precio_unitario), oferta_id: l.oferta_id || null,
+      })),
+    };
+    pintarEdOp();
+  }
+  function pintarEdOp() {
+    const E = S.edOp, venta = E.tipo === "venta";
+    const opciones = (sel) => `<option value="" ${!sel ? "selected" : ""}>— Elegir —</option>` +
+      S.productos.filter((p) => !venta || !esMat(p)).map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})</option>`).join("");
+    const total = E.lineas.reduce((x, l) => x + num(l.cantidad) * num(l.precio), 0);
+    abrirModal(`
+      <h2>✏️ Editar ${venta ? "venta" : "ajuste de stock"}</h2>
+      ${venta ? "" : `<p class="sub">Cantidad positiva = se sumó al stock; negativa = se restó.</p>`}
+      <div class="lineas-editor">
+        ${E.lineas.map((l, k) => `
+          <div class="linea-ed">
+            <select data-ch="eo-prod" data-k="${k}">${opciones(l.producto_id)}</select>
+            <div class="${venta ? "tres" : "fila-b"}">
+              <label>Cantidad${prod(l.producto_id) ? ` (${esc(prod(l.producto_id).unidad)})` : ""}<input inputmode="decimal" value="${esc(l.cantidad)}" data-in="eo-cant" data-k="${k}"></label>
+              ${venta ? `<label>Precio (${C.MONEDA})<input inputmode="decimal" value="${esc(l.precio)}" data-in="eo-precio" data-k="${k}"></label>
+              <span class="i-sub" id="eo-sub-${k}">${bs(num(l.cantidad) * num(l.precio))}</span>` : ""}
+              <button class="quitar" data-a="eo-quitar" data-k="${k}" aria-label="Quitar">✕</button>
+            </div>
+            ${l.oferta_id ? `<small class="tag-of">🏷️ con descuento</small>` : ""}
+          </div>`).join("")}
+      </div>
+      <button class="btn sec ancho" data-a="eo-agregar">➕ Otro producto</button>
+      <label>Nota<input value="${esc(E.nota)}" data-in="eo-nota"></label>
+      ${venta ? `<div class="total-grande" id="eo-total">${bs(total)}</div>` : ""}
+      <div class="acciones">
+        <button class="btn sec" data-a="cerrar">Cancelar</button>
+        <button class="btn grande" data-a="eo-guardar">✓ Guardar cambios</button>
+      </div>`, "alto");
+  }
+  function actualizarTotalEdOp(k) {
+    const E = S.edOp, l = E.lineas[k];
+    const sub = $(`#eo-sub-${k}`); if (sub) sub.textContent = bs(num(l.cantidad) * num(l.precio));
+    const t = $("#eo-total"); if (t) t.textContent = bs(E.lineas.reduce((x, y) => x + num(y.cantidad) * num(y.precio), 0));
+  }
+  async function guardarEdOp() {
+    const E = S.edOp, venta = E.tipo === "venta";
+    const validas = E.lineas.filter((l) => l.producto_id && num(l.cantidad) !== 0);
+    if (!validas.length) return toast(venta ? "La venta quedó vacía. Si no corresponde, mejor anúlala." : "Agrega al menos un producto", "error");
+    if (venta && validas.some((l) => num(l.cantidad) < 0)) return toast("En una venta las cantidades deben ser positivas", "error");
+    const op = S.operaciones.find((o) => o.id === E.opId);
+    const items = validas.map((l) => ({
+      lineaId: l.lineaId, producto_id: l.producto_id, cantidad: num(l.cantidad),
+      precio_unitario: venta ? num(l.precio) : 0, subtotal: venta ? redondear(num(l.cantidad) * num(l.precio), 2) : 0,
+      oferta_id: l.oferta_id || null,
+    }));
+    await actualizarOperacion(op, items, { nota: E.nota.trim() || null });
+    S.edOp = null; cerrarModal(); toast(venta ? "Venta corregida ✓" : "Ajuste corregido ✓"); render();
   }
 
   function filaOperacion(o) {
@@ -1101,13 +1335,15 @@
     const fijo = o.tipo === "gasto" && o.gasto_id ? ((S.gastos || GASTOS_INICIALES).fijos || []).find((f) => f.id === o.gasto_id) : null;
     const resumen = o.tipo === "gasto"
       ? `${fijo ? fijo.nombre : "Otro gasto"}${o.gasto_mes ? ` (${nombreMes(o.gasto_mes)})` : ""}`
-      : lineas.map((l) => `${cant(l.cantidad)} ${prod(l.producto_id)?.nombre || "?"}${l.oferta_id ? " 🏷️" : ""}`).join(", ");
-    const icono = { venta: "🟢", compra: "🔴", ajuste: "⚙️", gasto: "🟠" }[o.tipo] || "•";
+      : o.tipo === "produccion" ? (o.nota || "")
+      : lineas.filter((l) => num(l.cantidad) !== 0).map((l) => `${cant(l.cantidad)} ${prod(l.producto_id)?.nombre || "?"}${l.oferta_id ? " 🏷️" : ""}`).join(", ");
+    const icono = { venta: "🟢", compra: "🔴", ajuste: "⚙️", gasto: "🟠", produccion: "🥗" }[o.tipo] || "•";
+    const titulo = { produccion: "Preparación" }[o.tipo] || o.tipo[0].toUpperCase() + o.tipo.slice(1);
     return `<div class="fila ${o.anulada ? "anulada" : ""}">
-      <div class="crece"><b>${icono} ${o.tipo[0].toUpperCase() + o.tipo.slice(1)}</b> · ${fechaCorta(o.fecha)} ${hora(o.fecha)}${o.anulada ? " · ANULADA" : ""}<br>
-        <small>${esc(resumen)}${o.nota ? ` · ${esc(o.nota)}` : ""}</small></div>
+      <div class="crece"><b>${icono} ${titulo}</b> · ${fechaCorta(o.fecha)} ${hora(o.fecha)}${o.anulada ? " · ANULADA" : ""}<br>
+        <small>${esc(resumen)}${o.nota && o.tipo !== "produccion" ? ` · ${esc(o.nota)}` : ""}</small></div>
       <div class="derecha">${o.tipo !== "ajuste" ? `<b>${bs(o.total)}</b>` : ""}
-        ${!o.anulada && o.tipo !== "ajuste" ? `<br><button class="link rojo" data-a="anular" data-id="${o.id}">Anular</button>` : ""}</div>
+        ${!o.anulada ? `<br>${o.tipo !== "produccion" ? `<button class="link" data-a="editar-op" data-id="${o.id}">Editar</button> · ` : ""}<button class="link rojo" data-a="anular" data-id="${o.id}">Anular</button>` : ""}</div>
     </div>`;
   }
 
@@ -1206,8 +1442,8 @@
 
   // ================= EVENTOS =================
   const acciones = {
-    "cerrar": () => cerrarModal(),
-    "cerrar-fondo": () => { if (!S.editor) cerrarModal(); },
+    "cerrar": () => { S.prep = null; S.edOp = null; S.editor = null; cerrarModal(); },
+    "cerrar-fondo": () => { if (!S.editor && !S.prep && !S.edOp) cerrarModal(); },
     "ir": (el) => { S.vista = el.dataset.v; render(); },
     "categoria": (el) => { S.categoria = el.dataset.v; render(); },
 
@@ -1300,6 +1536,12 @@
     // Productos
     "nuevo-prod": () => modalProducto(null),
     "nuevo-material": () => modalProducto(null, true),
+    "nuevo-propio": () => abrirPreparacion(null),
+    "preparar": (el) => abrirPreparacion(prod(el.dataset.id)),
+    "pr-agregar": () => { S.prep.ingredientes.push({ producto_id: "", cantidad: "" }); pintarPrep(); },
+    "pr-quitar": (el) => { S.prep.ingredientes.splice(+el.dataset.k, 1); if (!S.prep.ingredientes.length) S.prep.ingredientes.push({ producto_id: "", cantidad: "" }); pintarPrep(); },
+    "pr-usar": (el) => { S.prep.precio = cant(el.dataset.v); const i = $("#pr-precio"); if (i) i.value = S.prep.precio; actualizarPrep(); },
+    "pr-guardar": () => guardarPrep(),
     "ver-materiales": (el) => { S.verMateriales = el.dataset.v === "1"; S.filtro = ""; render(); },
     "falta": async (el) => {
       const p = prod(el.dataset.id);
@@ -1329,13 +1571,19 @@
 
     // Caja
     "nuevo-gasto": () => modalGasto(),
-    "guardar-gasto": async () => {
+    "editar-op": (el) => editarOperacion(S.operaciones.find((o) => o.id === el.dataset.id)),
+    "eo-agregar": () => { S.edOp.lineas.push({ producto_id: "", cantidad: "", precio: "" }); pintarEdOp(); },
+    "eo-quitar": (el) => { S.edOp.lineas.splice(+el.dataset.k, 1); pintarEdOp(); },
+    "eo-guardar": () => guardarEdOp(),
+    "guardar-gasto": async (el) => {
       const monto = num($("#g-monto").value);
       if (monto <= 0) return toast("Escribe el monto", "error");
       const sel = $("#g-fijo").value;
       const fijo = sel !== "otro";
-      await guardarOperacion("gasto", [], { total: monto, nota: $("#g-nota").value.trim(), gasto_id: fijo ? sel : null, gasto_mes: fijo ? $("#g-mes").value : null });
-      cerrarModal(); toast("Gasto anotado ✓"); render();
+      const datos = { total: monto, nota: $("#g-nota").value.trim() || null, gasto_id: fijo ? sel : null, gasto_mes: fijo ? $("#g-mes").value : null };
+      if (el.dataset.id) await actualizarOperacion(S.operaciones.find((o) => o.id === el.dataset.id), [], datos);
+      else await guardarOperacion("gasto", [], datos);
+      cerrarModal(); toast(el.dataset.id ? "Gasto corregido ✓" : "Gasto anotado ✓"); render();
     },
     "gasto-agregar": () => { S.gastos.fijos.push({ id: DB.nuevoId(), nombre: "", mensual: 0 }); guardarGastosLuego(); render(); },
     "gasto-quitar": (el) => {
@@ -1395,6 +1643,13 @@
       f[el.dataset.campo] = el.dataset.campo === "mensual" ? Math.max(0, num(el.value)) : el.value;
       guardarGastosLuego();
     },
+    "eo-cant": (el) => { S.edOp.lineas[+el.dataset.k].cantidad = el.value; actualizarTotalEdOp(+el.dataset.k); },
+    "eo-precio": (el) => { S.edOp.lineas[+el.dataset.k].precio = el.value; actualizarTotalEdOp(+el.dataset.k); },
+    "eo-nota": (el) => { S.edOp.nota = el.value; },
+    "pr-nombre": (el) => { S.prep.nombre = el.value; },
+    "pr-cant": (el) => { S.prep.ingredientes[+el.dataset.k].cantidad = el.value; actualizarPrep(+el.dataset.k); },
+    "pr-rinde": (el) => { S.prep.rinde = el.value; actualizarPrep(); },
+    "pr-precio": (el) => { S.prep.precio = el.value; actualizarPrep(); },
     "ed-precio": (el) => { S.editor.lineas[el.dataset.k].precio = el.value; actualizarLineaEditor(+el.dataset.k); },
     "margen": (el) => {
       const M = S.margenes, cat = el.dataset.cat;
@@ -1420,6 +1675,13 @@
     "ed-unidad": (el) => { S.editor.lineas[el.dataset.k].unidad = el.value; actualizarLineaEditor(+el.dataset.k); },
     "ed-cat": (el) => { S.editor.lineas[el.dataset.k].categoria = el.value; pintarEditor(); },
     "poco-stock": (el) => { S.soloPocoStock = el.checked; render(); },
+    "eo-prod": (el) => {
+      const l = S.edOp.lineas[+el.dataset.k], p = prod(el.value);
+      if (l.producto_id !== el.value) { l.oferta_id = null; if (S.edOp.tipo === "venta" && p) l.precio = cant(p.precio_venta); }
+      l.producto_id = el.value; pintarEdOp();
+    },
+    "pr-ing": (el) => { S.prep.ingredientes[+el.dataset.k].producto_id = el.value; pintarPrep(); },
+    "pr-unidad": (el) => { S.prep.unidad = el.value; pintarPrep(); },
     "p-mat": (el) => { document.querySelector(".caja-modal").classList.toggle("es-mat", el.checked); },
     "transporte-activo": (el) => { S.gastos.transporte.activo = el.checked; guardarGastosLuego(); actualizarTextoTransporte(); },
     "g-fijo": (el) => { S.gastos_sel = el.value; $("#g-mes-caja").hidden = el.value === "otro"; },
