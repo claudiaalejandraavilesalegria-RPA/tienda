@@ -4,15 +4,28 @@
 // =====================================================================
 (function () {
   const NOMBRE = "tienda";
-  const VERSION = 1;
+  const VERSION = 2;
   let conexion = null;
 
   function abrir() {
     if (conexion) return Promise.resolve(conexion);
     return new Promise((ok, mal) => {
       const req = indexedDB.open(NOMBRE, VERSION);
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = (ev) => {
         const db = req.result;
+        if (ev.oldVersion < 1) crearV1(db);
+        if (ev.oldVersion < 2) {
+          // v2: ajustes compartidos entre dispositivos (márgenes, etc.)
+          const ajustes = db.createObjectStore("ajustes", { keyPath: "id" });
+          ajustes.createIndex("_pend", "_pend");
+        }
+      };
+      req.onsuccess = () => { conexion = req.result; ok(conexion); };
+      req.onerror = () => mal(req.error);
+    });
+  }
+
+  function crearV1(db) {
         const productos = db.createObjectStore("productos", { keyPath: "id" });
         productos.createIndex("_pend", "_pend");
         const ops = db.createObjectStore("operaciones", { keyPath: "id" });
@@ -23,10 +36,6 @@
         lineas.createIndex("operacion_id", "operacion_id");
         db.createObjectStore("audios", { keyPath: "id" });
         db.createObjectStore("meta", { keyPath: "clave" });
-      };
-      req.onsuccess = () => { conexion = req.result; ok(conexion); };
-      req.onerror = () => mal(req.error);
-    });
   }
 
   function promesa(req) {

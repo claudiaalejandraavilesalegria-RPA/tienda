@@ -56,9 +56,12 @@
 
   // ---------------- Datos ----------------
   async function recargar() {
-    const [productos, operaciones, lineas, audios] = await Promise.all([
-      DB.todos("productos"), DB.todos("operaciones"), DB.todos("lineas"), DB.todos("audios"),
+    const [productos, operaciones, lineas, audios, ajustes] = await Promise.all([
+      DB.todos("productos"), DB.todos("operaciones"), DB.todos("lineas"), DB.todos("audios"), DB.todos("ajustes"),
     ]);
+    const filaMargenes = ajustes.find((a) => a.id === "margenes");
+    // (si se está escribiendo un margen y aún no se guardó, no pisarlo)
+    if (!temporizadorAjuste) S.margenes = filaMargenes && filaMargenes.valor ? filaMargenes.valor : JSON.parse(JSON.stringify(MARGENES_INICIALES));
     productos.sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
     operaciones.sort((a, b) => (a.fecha < b.fecha ? 1 : -1));
     audios.sort((a, b) => (a.fecha < b.fecha ? 1 : -1));
@@ -158,6 +161,16 @@
     return op;
   }
 
+  // Ajustes compartidos: se suben a Supabase y llegan a todos los dispositivos.
+  async function guardarAjuste(id, valor) {
+    await DB.guardar({ ajustes: [{ id, valor, updated_at: ahora(), _pend: 1 }] });
+  }
+  let temporizadorAjuste = null;
+  function guardarMargenesLuego() {
+    clearTimeout(temporizadorAjuste);
+    temporizadorAjuste = setTimeout(async () => { temporizadorAjuste = null; await guardarAjuste("margenes", S.margenes); programarSync(); }, 600);
+  }
+
   async function guardarProducto(p) {
     const fila = { ...p, updated_at: ahora(), _pend: 1 };
     await DB.guardar({ productos: [fila] });
@@ -172,8 +185,8 @@
   }
 
   async function contarPendientes() {
-    const [a, b, c] = await Promise.all([DB.pendientes("productos"), DB.pendientes("operaciones"), DB.pendientes("lineas")]);
-    return a.length + b.length + c.length;
+    const listas = await Promise.all(["productos", "operaciones", "lineas", "ajustes"].map((t) => DB.pendientes(t)));
+    return listas.reduce((n, l) => n + l.length, 0);
   }
 
   async function actualizarIndicador() {
@@ -895,7 +908,7 @@
 
       <h2>Precios sugeridos</h2>
       <div class="panel">
-        <p class="sub">Al anotar una compra, la app sugiere el precio de venta: costo ÷ (1 − merma) ÷ (1 − margen), redondeado. El margen es lo que ganas sobre el precio de venta. Estos valores se guardan en este dispositivo.</p>
+        <p class="sub">Al anotar una compra, la app sugiere el precio de venta: costo ÷ (1 − merma) ÷ (1 − margen), redondeado. El margen es lo que ganas sobre el precio de venta. Se comparten con todos los dispositivos de la tienda.</p>
         <div class="tabla-margenes">
           <span></span><b>Margen %</b><b>Merma %</b>
           ${listaCategorias().map((c) => { const m = margenDe(c); return `
@@ -1021,7 +1034,7 @@
       const i = $(`#ed-precio-${k}`); if (i) i.value = v;
       actualizarLineaEditor(k);
     },
-    "margenes-reset": () => { S.margenes = JSON.parse(JSON.stringify(MARGENES_INICIALES)); DB.escribirMeta("margenes", S.margenes); render(); toast("Márgenes restablecidos"); },
+    "margenes-reset": async () => { S.margenes = JSON.parse(JSON.stringify(MARGENES_INICIALES)); await guardarAjuste("margenes", S.margenes); programarSync(); render(); toast("Márgenes restablecidos"); },
     "ed-descartar": async () => {
       if (!confirm("¿Borrar este audio sin guardar la compra?")) return;
       await DB.borrar("audios", S.editor.audioId);
@@ -1101,7 +1114,7 @@
     "margen": (el) => {
       const M = S.margenes, cat = el.dataset.cat;
       M[cat] = { ...(M[cat] || margenDe(cat)), [el.dataset.campo]: Math.min(90, Math.max(0, num(el.value))) };
-      DB.escribirMeta("margenes", M);
+      guardarMargenesLuego();
       const ej = $(`#ej-${CSS.escape(cat)}`); if (ej) ej.textContent = ejemploMargen(cat);
     },
     "ed-nota": (el) => { S.editor.nota = el.value; },
@@ -1161,7 +1174,10 @@
     document.title = C.NOMBRE_TIENDA;
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     await DB.abrir();
-    S.margenes = await DB.leerMeta("margenes", null) || JSON.parse(JSON.stringify(MARGENES_INICIALES));
+    // Antes (v1.3.0) los márgenes se guardaban solo en este dispositivo: pasarlos a la tabla compartida.
+    const viejos = await DB.leerMeta("margenes", null);
+    if (viejos && !(await DB.uno("ajustes", "margenes"))) await guardarAjuste("margenes", viejos);
+    if (viejos) await DB.guardar({ meta: [{ clave: "margenes", valor: null }] });
     S.dispositivo = await DB.leerMeta("dispositivo", /iPad|Macintosh/.test(navigator.userAgent) && "ontouchend" in document ? "iPad" : "Celular");
     const sesion = await DB.leerMeta("sesion");
     S.sesion = sesion ? { email: sesion.email } : null;
