@@ -53,8 +53,8 @@
     return Number.isFinite(x) ? x : 0;
   };
   const redondear = (n, d = 2) => Math.round(n * 10 ** d) / 10 ** d;
-  // En Bolivia no hay monedas de 1 ni 5 centavos: precios, subtotales y descuentos van en múltiplos de 0,10.
-  const redondearBs = (n) => Math.round((Number(n) || 0) * 10 + 1e-9) / 10;
+  // En Bolivia no hay monedas de 1 ni 5 centavos: precios, subtotales y descuentos van en múltiplos de 0,10, siempre redondeados hacia arriba.
+  const redondearBs = (n) => Math.ceil((Number(n) || 0) * 10 - 1e-9) / 10;
   const ahora = () => new Date().toISOString();
   const normal = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").trim();
   const prod = (id) => S.productos.find((p) => p.id === id);
