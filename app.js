@@ -1752,4 +1752,20 @@
 
   window.App = { S, recargar, render }; // para pruebas
   iniciar();
+
+  // Registro del service worker (antes estaba en index.html; se movió aquí por la Content-Security-Policy).
+  if ("serviceWorker" in navigator) {
+    let recargado = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (recargado) return;
+      recargado = true;
+      location.reload();
+    });
+    navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((reg) => {
+      // Buscar actualizaciones cada 15 minutos y al volver a la app.
+      const revisar = () => { if (navigator.onLine) reg.update().catch(() => {}); };
+      setInterval(revisar, 15 * 60 * 1000);
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) revisar(); });
+    }).catch(() => {});
+  }
 })();
