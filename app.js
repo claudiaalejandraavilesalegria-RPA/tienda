@@ -53,6 +53,8 @@
     return Number.isFinite(x) ? x : 0;
   };
   const redondear = (n, d = 2) => Math.round(n * 10 ** d) / 10 ** d;
+  // En Bolivia no hay monedas de 1 ni 5 centavos: precios, subtotales y descuentos van en múltiplos de 0,10.
+  const redondearBs = (n) => Math.round((Number(n) || 0) * 10 + 1e-9) / 10;
   const ahora = () => new Date().toISOString();
   const normal = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").trim();
   const prod = (id) => S.productos.find((p) => p.id === id);
@@ -105,8 +107,8 @@
   function precioOferta(p) {
     const o = p && p.oferta, precio = num(p && p.precio_venta);
     if (!o) return precio;
-    if (o.tipo === "fijo") return redondear(num(o.valor), 2); // "precio anterior": precio fijo
-    return redondear(Math.max(0, o.tipo === "pct" ? precio * (1 - num(o.valor) / 100) : precio - num(o.valor)), 2);
+    if (o.tipo === "fijo") return redondearBs(num(o.valor)); // "precio anterior": precio fijo
+    return redondearBs(Math.max(0, o.tipo === "pct" ? precio * (1 - num(o.valor) / 100) : precio - num(o.valor)));
   }
   function ofertaRestante(p) {
     const o = p && p.oferta;
@@ -379,9 +381,9 @@
     const existente = S.carrito.find((i) => i.producto_id === p.id && (i.oferta_id || null) === ofertaId);
     if (existente) {
       existente.cantidad = redondear(existente.cantidad + cantidad, 3);
-      existente.subtotal = redondear(existente.cantidad * existente.precio_unitario, 2);
+      existente.subtotal = redondearBs(existente.cantidad * existente.precio_unitario);
     } else {
-      S.carrito.push({ producto_id: p.id, oferta_id: ofertaId, cantidad, precio_unitario: precio, subtotal: redondear(cantidad * precio, 2) });
+      S.carrito.push({ producto_id: p.id, oferta_id: ofertaId, cantidad, precio_unitario: precio, subtotal: redondearBs(cantidad * precio) });
     }
     render();
   }
@@ -685,7 +687,7 @@
     for (const l of validas) {
       if (!l.producto_id || l.producto_id === "nuevo" || vistos.has(l.producto_id)) continue;
       vistos.add(l.producto_id);
-      const p = prod(l.producto_id), nuevo = redondear(num(l.precio), 2), viejo = num(p.precio_venta);
+      const p = prod(l.producto_id), nuevo = redondearBs(num(l.precio)), viejo = num(p.precio_venta);
       const queda = stockDe(p.id);
       const activa = ofertaActiva(p);
       if (viejo > 0 && nuevo > viejo + 0.004 && queda > 0) lista.push({ p, viejo, nuevo, queda, conOferta: activa && !esPrecioAnterior(p), habiaAnterior: activa && esPrecioAnterior(p) });
@@ -733,7 +735,7 @@
         if (!p) {
           p = await guardarProducto({
             id: DB.nuevoId(), nombre: l.nombre_nuevo.trim(), emoji: l.categoria === "Materiales" ? "🛍️" : "📦", unidad: l.unidad,
-            precio_venta: l.categoria === "Materiales" ? 0 : redondear(num(l.precio), 2), categoria: l.categoria || "Otros", sinonimos: [], stock_minimo: 0, activo: true,
+            precio_venta: l.categoria === "Materiales" ? 0 : redondearBs(num(l.precio)), categoria: l.categoria || "Otros", sinonimos: [], stock_minimo: 0, activo: true,
             es_material: l.categoria === "Materiales", falta: false,
           });
           S.productos.push(p);
@@ -745,7 +747,7 @@
         if (dicho && dicho !== normal(p.nombre) && !(p.sinonimos || []).some((s) => normal(s) === dicho)) {
           p = await guardarProducto({ ...p, sinonimos: [...(p.sinonimos || []), l.nombre_dicho.trim()] });
         }
-        const nuevoPrecio = redondear(num(l.precio), 2);
+        const nuevoPrecio = redondearBs(num(l.precio));
         if (nuevoPrecio > 0 && Math.abs(nuevoPrecio - num(p.precio_venta)) >= 0.005) {
           const m = mantener.get(p.id);
           // Lo que ya había se sigue vendiendo al precio anterior (como un descuento por esa cantidad).
@@ -928,7 +930,7 @@
     const faltan = ings.filter((i) => !esMat(prod(i.producto_id)) && num(i.cantidad) > stockDe(i.producto_id) + 1e-9);
     if (faltan.length && !confirm(`Según la app no alcanza: ${faltan.map((i) => prod(i.producto_id).nombre).join(", ")}.\n¿Guardar igual?`)) return;
     const receta = { ingredientes: ings.map((i) => ({ producto_id: i.producto_id, cantidad: redondear(num(i.cantidad), 3) })), rinde: redondear(R.rinde, 3) };
-    const precio = redondear(num(P.precio), 2);
+    const precio = redondearBs(num(P.precio));
     let p;
     if (P.productoId) {
       const base = prod(P.productoId);
@@ -1090,7 +1092,7 @@
     if (repetido) return toast("Ya existe un producto con ese nombre", "error");
     const base = id ? prod(id) : { id: DB.nuevoId() };
     const mat = $("#p-mat").checked;
-    const precio = redondear(num($("#p-precio").value), 2);
+    const precio = redondearBs(num($("#p-precio").value));
     const d = mat ? { oferta: null } : leerDescuento(id ? base : null, precio);
     if (d.error) return toast(d.error, "error");
     await guardarProducto({
@@ -1323,7 +1325,7 @@
     const op = S.operaciones.find((o) => o.id === E.opId);
     const items = validas.map((l) => ({
       lineaId: l.lineaId, producto_id: l.producto_id, cantidad: num(l.cantidad),
-      precio_unitario: venta ? num(l.precio) : 0, subtotal: venta ? redondear(num(l.cantidad) * num(l.precio), 2) : 0,
+      precio_unitario: venta ? num(l.precio) : 0, subtotal: venta ? redondearBs(num(l.cantidad) * num(l.precio)) : 0,
       oferta_id: l.oferta_id || null,
     }));
     await actualizarOperacion(op, items, { nota: E.nota.trim() || null });
@@ -1465,7 +1467,7 @@
     "menos": (el) => {
       const k = +el.dataset.k, it = S.carrito[k], p = prod(it.producto_id);
       it.cantidad = redondear(it.cantidad - (esDivisible(p) ? 0.5 : 1), 3);
-      if (it.cantidad <= 0) S.carrito.splice(k, 1); else it.subtotal = redondear(it.cantidad * it.precio_unitario, 2);
+      if (it.cantidad <= 0) S.carrito.splice(k, 1); else it.subtotal = redondearBs(it.cantidad * it.precio_unitario);
       render();
     },
     "quitar-item": (el) => { S.carrito.splice(+el.dataset.k, 1); render(); },
@@ -1483,7 +1485,7 @@
         const k = +el.dataset.k;
         if (q <= 0) { S.carrito.splice(k, 1); cerrarModal(); render(); return; }
         if (desc && !cabeDescuento(p, descuentoEnCarrito(p, k) + q, descuentoEnCarrito(p, k))) return;
-        const aplicar = () => { Object.assign(S.carrito[k], { cantidad: q, subtotal: redondear(q * S.carrito[k].precio_unitario, 2) }); render(); };
+        const aplicar = () => { Object.assign(S.carrito[k], { cantidad: q, subtotal: redondearBs(q * S.carrito[k].precio_unitario) }); render(); };
         cerrarModal(); conStock(p, enCarrito(p.id) - S.carrito[k].cantidad + q, aplicar); return;
       }
       if (q <= 0) return toast("Escribe una cantidad", "error");
