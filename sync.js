@@ -187,9 +187,8 @@
     try {
       const subidos = await subir();
       const bajados = await bajar();
-      const audios = await procesarAudios(catalogoFn ? catalogoFn() : []);
       await DB.escribirMeta("ultima_sync", new Date().toISOString());
-      return { subidos, bajados, audios };
+      return { subidos, bajados, audios: 0 };
     } catch (e) {
       const m = String(e.message || e);
       if (m === "sin_sesion" || m === "sesion_vencida") return { error: "Inicia sesión en Ajustes para sincronizar." };

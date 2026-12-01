@@ -519,8 +519,7 @@
           <div class="fila">
             <div>
               <b>${fechaCorta(a.fecha)} ${hora(a.fecha)}</b> · ${a.segundos || 0} s<br>
-              <small>${a.estado === "borrador" ? "✅ Listo para revisar"
-                : a.error ? `⏳ ${esc(a.error)}` : "⏳ Esperando internet para procesar"}</small>
+              <small>${a.estado === "borrador" ? "✅ Listo para revisar" : "🎙️ Pendiente de anotar"}</small>
             </div>
             <div class="fila-acciones">
               ${a.estado === "borrador" ? `<button class="btn" data-a="revisar" data-id="${a.id}">Revisar</button>`
@@ -811,6 +810,7 @@
         <span><b>${esc(p.nombre)}</b><br><small>${u ? `Última compra: ${bs(u.costo)} / ${esc(p.unidad)} · ${fechaCorta(u.fecha)}` : "Sin compras todavía"}</small></span>
       </button>
       <button class="btn ${p.falta ? "" : "sec"} mini-btn" data-a="falta" data-id="${p.id}">${p.falta ? "⚠️ Falta comprar" : "Queda poco"}</button>
+      <button class="btn sec mini-btn" data-a="compra-material" data-id="${p.id}">💸 Compra</button>
     </div>`;
   }
 
@@ -1509,6 +1509,11 @@
     "terminar-grab": () => terminarGrabacion(),
     "cancelar-grab": () => { clearInterval(relojGrabacion); Grabadora.cancelar(); render(); },
     "compra-manual": () => abrirEditor(null),
+    "compra-material": (el) => {
+      // Registrar la compra de un material ya existente, con su precio y cantidad
+      S.editor = { audioId: null, transcripcion: "", nota: "", lineas: [{ ...lineaVacia(), producto_id: el.dataset.id }], conBlob: false };
+      pintarEditor();
+    },
     "revisar": (el) => abrirEditor(S.audios.find((a) => a.id === el.dataset.id)),
     "manual-audio": (el) => {
       const a = S.audios.find((x) => x.id === el.dataset.id);
