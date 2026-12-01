@@ -14,4 +14,4 @@ window.CONFIG = {
   MINUTOS_SYNC: 2,
 };
 // Versión de la app (se muestra en Ajustes). Sube este número con cada publicación.
-window.VERSION_APP = "1.5.4";
+window.VERSION_APP = "1.5.5";

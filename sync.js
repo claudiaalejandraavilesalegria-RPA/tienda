@@ -8,7 +8,7 @@
   const C = window.CONFIG;
   const TABLAS = ["productos", "operaciones", "lineas", "ajustes"]; // en este orden por las claves foráneas
   const CAMPOS = {
-    productos: ["id", "nombre", "emoji", "unidad", "precio_venta", "categoria", "sinonimos", "stock_minimo", "activo", "oferta", "es_material", "falta", "receta", "updated_at"],
+    productos: ["id", "nombre", "emoji", "unidad", "precio_venta", "categoria", "sinonimos", "stock_minimo", "activo", "oferta", "es_material", "falta", "receta", "eliminado", "updated_at"],
     operaciones: ["id", "tipo", "fecha", "total", "pago", "nota", "origen", "dispositivo", "anulada", "gasto_id", "gasto_mes", "updated_at"],
     lineas: ["id", "operacion_id", "producto_id", "cantidad", "precio_unitario", "subtotal", "oferta_id", "updated_at"],
     ajustes: ["id", "valor", "updated_at"],

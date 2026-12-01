@@ -58,6 +58,7 @@
   const ahora = () => new Date().toISOString();
   const normal = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").trim();
   const prod = (id) => S.productos.find((p) => p.id === id);
+  const vivos = () => S.productos.filter((p) => !p.eliminado); // productos no eliminados (las listas usan esta)
   const esDivisible = (p) => p && DIVISIBLES.includes(p.unidad);
   const hora = (iso) => new Date(iso).toLocaleTimeString("es-BO", { hour: "2-digit", minute: "2-digit" });
   const fechaCorta = (iso) => new Date(iso).toLocaleDateString("es-BO", { day: "2-digit", month: "2-digit" });
@@ -258,7 +259,7 @@
     if (!S.sesion) { await actualizarIndicador(); return; }
     const pintar = setTimeout(actualizarIndicador, 0);
     const r = await Sync.sincronizar(() =>
-      S.productos.filter((p) => p.activo !== false).map((p) => ({ id: p.id, nombre: p.nombre, unidad: p.unidad, sinonimos: p.sinonimos || [] }))
+      vivos().filter((p) => p.activo !== false).map((p) => ({ id: p.id, nombre: p.nombre, unidad: p.unidad, sinonimos: p.sinonimos || [] }))
     );
     clearTimeout(pintar);
     if (r.omitido) return;
@@ -296,13 +297,13 @@
 
   // ================= VENDER =================
   function categorias() {
-    const set = new Set(S.productos.filter((p) => p.activo !== false && !esMat(p)).map((p) => p.categoria || "Otros"));
+    const set = new Set(vivos().filter((p) => p.activo !== false && !esMat(p)).map((p) => p.categoria || "Otros"));
     return ["Todas", ...[...set].sort()];
   }
 
   function vVender() {
     const f = normal(S.filtro);
-    const lista = S.productos.filter((p) =>
+    const lista = vivos().filter((p) =>
       p.activo !== false && !esMat(p) &&
       (S.categoria === "Todas" || (p.categoria || "Otros") === S.categoria) &&
       (!f || normal(p.nombre).includes(f) || (p.sinonimos || []).some((s) => normal(s).includes(f)))
@@ -484,8 +485,8 @@
   let relojGrabacion = null;
 
   function panelFaltaComprar() {
-    const mats = S.productos.filter((p) => esMat(p) && p.falta && p.activo !== false);
-    const pocos = S.productos.filter((p) => !esMat(p) && p.activo !== false && num(p.stock_minimo) > 0 && stockDe(p.id) <= num(p.stock_minimo));
+    const mats = vivos().filter((p) => esMat(p) && p.falta && p.activo !== false);
+    const pocos = vivos().filter((p) => !esMat(p) && p.activo !== false && num(p.stock_minimo) > 0 && stockDe(p.id) <= num(p.stock_minimo));
     if (!mats.length && !pocos.length) return "";
     return `<h2>🛒 Falta comprar</h2>
       <div class="lista">
@@ -598,7 +599,7 @@
 
   const lineaVacia = () => ({ producto_id: "", nombre_nuevo: "", nombre_dicho: "", unidad: "unidad", cantidad: "", costo: "", precio: "", categoria: "Otros", duda: "" });
   const CATEGORIAS_BASE = ["Frutas", "Verduras", "Abarrotes", "Hogar", "Preparados", "Otros"];
-  const listaCategorias = (conMateriales = false) => [...new Set([...CATEGORIAS_BASE, ...S.productos.filter((x) => !esMat(x)).map((x) => x.categoria).filter(Boolean)])]
+  const listaCategorias = (conMateriales = false) => [...new Set([...CATEGORIAS_BASE, ...vivos().filter((x) => !esMat(x)).map((x) => x.categoria).filter(Boolean)])]
     .concat(conMateriales ? ["Materiales"] : []);
 
   function pintarEditor() {
@@ -607,7 +608,7 @@
     const opciones = (sel) => `
       <option value="" ${!sel ? "selected" : ""}>— Elegir producto —</option>
       <option value="nuevo" ${sel === "nuevo" ? "selected" : ""}>➕ Producto nuevo</option>
-      ${S.productos.map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})${esMat(p) ? " · material" : ""}</option>`).join("")}`;
+      ${vivos().map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})${esMat(p) ? " · material" : ""}</option>`).join("")}`;
 
     abrirModal(`
       <h2>${E.editId ? "✏️ Editar compra" : E.audioId ? "Revisar compra" : "Anotar compra"}</h2>
@@ -730,7 +731,7 @@
       let p;
       if (l.producto_id === "nuevo") {
         // ¿Ya existe con ese nombre?
-        p = S.productos.find((x) => normal(x.nombre) === normal(l.nombre_nuevo));
+        p = vivos().find((x) => normal(x.nombre) === normal(l.nombre_nuevo));
         if (!p) {
           p = await guardarProducto({
             id: DB.nuevoId(), nombre: l.nombre_nuevo.trim(), emoji: l.categoria === "Materiales" ? "🛍️" : "📦", unidad: l.unidad,
@@ -795,7 +796,7 @@
   }
 
   function pestanasProductos() {
-    const nMat = S.productos.filter((p) => esMat(p) && p.falta).length;
+    const nMat = vivos().filter((p) => esMat(p) && p.falta).length;
     return `<div class="chips">
       <button class="chip ${!S.verMateriales ? "activo" : ""}" data-a="ver-materiales" data-v="0">🛒 Para vender</button>
       <button class="chip ${S.verMateriales ? "activo" : ""}" data-a="ver-materiales" data-v="1">🧻 Materiales${nMat ? ` <span class="globo">${nMat}</span>` : ""}</button>
@@ -816,7 +817,7 @@
 
   function vMateriales() {
     const f = normal(S.filtro);
-    const lista = S.productos.filter((p) => esMat(p) && (!f || normal(p.nombre).includes(f)))
+    const lista = vivos().filter((p) => esMat(p) && (!f || normal(p.nombre).includes(f)))
       .sort((a, b) => (b.falta ? 1 : 0) - (a.falta ? 1 : 0));
     return `
       ${pestanasProductos()}
@@ -879,7 +880,7 @@
     const P = S.prep;
     const nuevo = !P.productoId;
     const opciones = (sel) => `<option value="" ${!sel ? "selected" : ""}>— Elegir —</option>` +
-      S.productos.filter((p) => p.activo !== false && p.id !== P.productoId)
+      vivos().filter((p) => p.activo !== false && p.id !== P.productoId)
         .map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})${esMat(p) ? " · material" : ""}</option>`).join("");
     abrirModal(`
       <h2>🥗 ${nuevo ? "Crear producto propio" : `Preparar ${esc(P.nombre)}`}</h2>
@@ -921,7 +922,7 @@
     const nombre = (P.nombre || "").trim();
     if (!P.productoId) {
       if (!nombre) return toast("Escribe el nombre del producto", "error");
-      if (S.productos.some((x) => normal(x.nombre) === normal(nombre))) return toast("Ya existe un producto con ese nombre", "error");
+      if (vivos().some((x) => normal(x.nombre) === normal(nombre))) return toast("Ya existe un producto con ese nombre", "error");
     }
     const ings = P.ingredientes.filter((i) => i.producto_id && num(i.cantidad) > 0);
     if (!ings.length) return toast("Agrega al menos un ingrediente con cantidad", "error");
@@ -958,11 +959,11 @@
   function vProductos() {
     if (S.verMateriales) return vMateriales();
     const f = normal(S.filtro);
-    const lista = S.productos.filter((p) => !esMat(p) &&
+    const lista = vivos().filter((p) => !esMat(p) &&
       (!f || normal(p.nombre).includes(f)) &&
       (!S.soloPocoStock || (p.activo !== false && stockDe(p.id) <= num(p.stock_minimo)))
     );
-    const negativos = S.productos.filter((p) => !esMat(p) && stockDe(p.id) < 0);
+    const negativos = vivos().filter((p) => !esMat(p) && stockDe(p.id) < 0);
     return `
       ${pestanasProductos()}
       ${negativos.length ? `
@@ -1002,7 +1003,7 @@
     const n = p || { id: "", nombre: "", emoji: material ? "🛍️" : "📦", unidad: "unidad", precio_venta: "", categoria: material ? "Materiales" : "", sinonimos: [], stock_minimo: 0, activo: true, es_material: material };
     const mat = esMat(n);
     const u = p ? ultimaCompra(p.id) : null;
-    const cats = [...new Set(["Frutas", "Verduras", "Abarrotes", "Hogar", "Otros", ...S.productos.map((x) => x.categoria).filter(Boolean)])];
+    const cats = [...new Set(["Frutas", "Verduras", "Abarrotes", "Hogar", "Otros", ...vivos().map((x) => x.categoria).filter(Boolean)])];
     abrirModal(`
       <h2>${p ? (mat ? "Editar material" : "Editar producto") : (mat ? "Nuevo material" : "Nuevo producto")}</h2>
       <label>Nombre<input id="p-nombre" value="${esc(n.nombre)}"></label>
@@ -1031,6 +1032,7 @@
       ${p ? `<label class="check"><input id="p-activo" type="checkbox" ${n.activo !== false ? "checked" : ""}> <span class="solo-venta-i">Se vende actualmente</span><span class="solo-material-i">Se usa actualmente</span></label>
       <div class="caja-stock solo-venta">Stock actual: <b>${cant(stockDe(p.id))} ${esc(p.unidad)}</b>
         <button class="btn sec" data-a="contar" data-id="${p.id}">Corregir stock</button></div>` : ""}
+      ${p ? `<button class="btn sec rojo-t ancho" data-a="eliminar-prod" data-id="${p.id}">🗑️ Eliminar ${mat ? "material" : "producto"}</button>` : ""}
       <div class="acciones">
         <button class="btn sec" data-a="cerrar">Cancelar</button>
         <button class="btn" data-a="guardar-prod" data-id="${p ? p.id : ""}">Guardar</button>
@@ -1088,7 +1090,7 @@
   async function guardarProdDesdeModal(id) {
     const nombre = $("#p-nombre").value.trim();
     if (!nombre) return toast("Falta el nombre", "error");
-    const repetido = S.productos.find((x) => normal(x.nombre) === normal(nombre) && x.id !== id);
+    const repetido = vivos().find((x) => normal(x.nombre) === normal(nombre) && x.id !== id);
     if (repetido) return toast("Ya existe un producto con ese nombre", "error");
     const base = id ? prod(id) : { id: DB.nuevoId() };
     const mat = $("#p-mat").checked;
@@ -1110,6 +1112,20 @@
     await recargar();
     programarSync();
     toast("Producto guardado ✓");
+    render();
+  }
+
+  // Eliminar = marcar como eliminado. No se borra de verdad porque las compras y ventas
+  // anteriores lo referencian; así el historial de Caja sigue completo.
+  async function eliminarProducto(id) {
+    const p = prod(id);
+    if (!p) return;
+    if (!confirm(`¿Eliminar “${p.nombre}”?\n\nDejará de aparecer en la app. Las ventas y compras anteriores se conservan.`)) return;
+    await guardarProducto({ ...p, eliminado: true, activo: false, falta: false });
+    cerrarModal();
+    await recargar();
+    programarSync();
+    toast(`“${p.nombre}” eliminado ✓`);
     render();
   }
 
@@ -1286,7 +1302,7 @@
   function pintarEdOp() {
     const E = S.edOp, venta = E.tipo === "venta";
     const opciones = (sel) => `<option value="" ${!sel ? "selected" : ""}>— Elegir —</option>` +
-      S.productos.filter((p) => !venta || !esMat(p)).map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})</option>`).join("");
+      vivos().filter((p) => !venta || !esMat(p)).map((p) => `<option value="${p.id}" ${sel === p.id ? "selected" : ""}>${esc(p.emoji || "")} ${esc(p.nombre)} (${esc(p.unidad)})</option>`).join("");
     const total = E.lineas.reduce((x, l) => x + num(l.cantidad) * num(l.precio), 0);
     abrirModal(`
       <h2>✏️ Editar ${venta ? "venta" : "ajuste de stock"}</h2>
@@ -1563,6 +1579,7 @@
       $("#p-emoji").value = el.dataset.v;
     },
     "guardar-prod": (el) => guardarProdDesdeModal(el.dataset.id),
+    "eliminar-prod": (el) => eliminarProducto(el.dataset.id),
     "usar-precio-prod": (el) => { $("#p-precio").value = cant(el.dataset.v); vistaPreviaDescuento(); },
     "quitar-oferta": () => { $("#o-cant").value = ""; $("#o-valor").value = ""; vistaPreviaDescuento(); },
     "contar": (el) => modalContar(prod(el.dataset.id)),
